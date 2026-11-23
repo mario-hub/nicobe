@@ -22,6 +22,12 @@ public sealed class SubtitleControl
         CommentDisplayedByPlayer=AwaitingSuppression=false;
     }
     public void SetSource(AssSubtitle? value) { source = value; lastQuery = double.NegativeInfinity;AwaitingSuppression=value!=null;waitUntil=double.NaN; }
+    internal void TakeOverCommentary()
+    {
+        if(!CommentDisplayedByPlayer)return;
+        userOverride=false;
+        lastQuery=double.NegativeInfinity;
+    }
     public void Poll(bool visible, double wall)
     {
         enabled = visible;

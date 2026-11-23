@@ -6,9 +6,25 @@ struct RefreshRate {
     UINT numerator=0,denominator=0;
     bool Known() const {return denominator && numerator>denominator;}
     double Hz() const {return Known()?double(numerator)/denominator:0.;}
-    UINT Divisor() const {return Known()?std::max(1U,UINT(numerator/(60ULL*denominator))):1;}
-    double Target() const {return Known()?Hz()/Divisor():60.;}
+    double Target(UINT requestedFps=60) const {return Known()?std::min(Hz(),double(requestedFps)):requestedFps;}
 };
+
+// Space submissions over whole vblanks. Carry the fractional remainder so a
+// 144 Hz output can average 60 FPS without drifting to a fixed divisor.
+struct RefreshCadence {
+    unsigned long long remainder=0;
+    UINT Next(const RefreshRate& rate,UINT requestedFps) {
+        const auto step=static_cast<unsigned long long>(requestedFps)*rate.denominator;
+        if(!rate.Known()||rate.numerator<=step){remainder=0;return 1;}
+        const auto sum=rate.numerator+remainder;
+        remainder=sum%step;
+        return static_cast<UINT>(sum/step);
+    }
+};
+
+static double PreparationBudgetMs(double targetFps) {
+    return std::min(3.0,250.0/targetFps);
+}
 
 static RefreshRate ReadRefreshRate(HMONITOR handle) {
     MONITORINFOEXW monitor{};monitor.cbSize=sizeof(monitor);

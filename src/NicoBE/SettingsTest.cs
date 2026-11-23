@@ -60,6 +60,9 @@ public static class SettingsTest
             var opacity=Field<System.Windows.Controls.Slider>(applying,"opacity");
             var fixedTime=Field<System.Windows.Controls.Slider>(applying,"fixedTime");
             var maximumComments=Field<System.Windows.Controls.Slider>(applying,"maximumComments");
+            var frameRate=Field<System.Windows.Controls.Slider>(applying,"frameRate");
+            Check(frameRate.Value==1&&frameRate.Maximum==6&&config.CommentFrameRate==60,"Frame rate slider defaults to 60 FPS and offers seven steps");
+            frameRate.Value=5;
             Check(opacity.Value==config.Opacity*100&&fixedTime.Value==config.FixedCommentSeconds&&maximumComments.Value==config.MaxVisibleComments,"opacity fixed duration and count load shared defaults");
             opacity.Value=60;fixedTime.Value=8;maximumComments.Value=40;
             var outline=Field<System.Windows.Controls.ComboBox>(applying,"outline");
@@ -83,6 +86,7 @@ public static class SettingsTest
             fontSize.Value=125;autoStart.IsChecked=true;applying.Apply(false);
             Check(commits==1 && stored?.FontSize==60 && running?.FontSize==60 && !closed && toggles.Value!=null,"Apply saves and updates without closing");
             Check(stored?.AutoFetchPastLogs==true&&running?.AutoFetchPastLogs==true,"Apply persists and applies automatic fetch ON");
+            Check(stored?.CommentFrameRate==120&&running?.CommentFrameRate==120,"Frame rate setting is saved and applied");
             Check(stored?.Opacity==.6&&running?.Opacity==.6&&stored.FixedCommentSeconds==8&&running.FixedCommentSeconds==8&&stored.MaxVisibleComments==40&&running.MaxVisibleComments==40,"opacity duration and count save and apply");
             Check(stored?.MatchExternalAssPrefix==false&&running?.MatchExternalAssPrefix==false,"prefix ASS OFF persists and applies");
             string autoFile=Path.Combine(Paths.Logs,"auto-setting-roundtrip.json");
@@ -90,6 +94,7 @@ public static class SettingsTest
             var reopenedConfig=System.Text.Json.JsonSerializer.Deserialize<Config>(File.ReadAllText(autoFile),Config.Json)!;
             var reopened=new SettingsWindow(reopenedConfig,_=>{},new MemoryStartup(),persist:_=>{});
             Check(Field<System.Windows.Controls.CheckBox>(reopened,"autoPastLogs").IsChecked==true,"automatic fetch stays ON after file roundtrip and settings recreation");
+            Check(Field<System.Windows.Controls.Slider>(reopened,"frameRate").Value==5,"Frame rate slider restores its saved choice");
             Check(Field<System.Windows.Controls.Slider>(reopened,"opacity").Value==60&&Field<System.Windows.Controls.Slider>(reopened,"fixedTime").Value==8&&Field<System.Windows.Controls.Slider>(reopened,"maximumComments").Value==40,"opacity duration and count survive saved-settings reload");
             Check(Field<System.Windows.Controls.CheckBox>(reopened,"externalAssPrefix").IsChecked==false,"prefix ASS OFF survives settings recreation");
             reopened.Close();

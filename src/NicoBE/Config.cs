@@ -34,6 +34,8 @@ public sealed class Config
     public double Opacity { get; set; } = CommentDisplayDefaults.Opacity;
     public double CommentOffsetSeconds { get; set; } = -CommentDisplayDefaults.AdvanceSeconds;
     public int PollIntervalMs { get; set; } = 100;
+    internal static IReadOnlyList<int> FrameRates {get;}=Array.AsReadOnly(new[]{30,60,72,75,90,120,144});
+    public int CommentFrameRate {get;set;}=60;
     public int? ServiceId { get; set; }
     public Dictionary<string, string> ChannelOverrides { get; set; } = new();
     public bool SetupCompleted {get;set;}
@@ -62,6 +64,7 @@ public sealed class Config
     {
         var c=this;
         if(CommentPreference is not ("Original" or "ASS"))throw new Exception("コメントの優先形式が不正です。");
+        if(!FrameRates.Contains(CommentFrameRate))throw new Exception("コメントのフレームレートが不正です。");
         if(string.IsNullOrWhiteSpace(FontFamily))throw new Exception("コメントのフォントを指定してください。");
         if(FontWeight is not (400 or 700 or 900))throw new Exception("文字の太さは400、700、900のいずれかを指定してください。");
         if(OutlineLevel is <0 or >5)throw new Exception("縁取りの太さは0～5で指定してください。");

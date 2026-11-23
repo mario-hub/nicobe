@@ -124,6 +124,7 @@ public sealed class MainWindow : Window
     async Task PrepareCommentsAsync(string file)
     {
         file=Path.GetFullPath(file);var selected=currentFile==file?commentSession?.Selection:null;
+        var droppedAss=currentFile==file?commentSession?.DroppedAss:null;
         overlay.Follow(mpc?.PlayerWindow??0,false);
         int mine=++generation;engine.Reset();lastPositionWall=double.NegativeInfinity;
         reportedErrors.Clear();StopLiveComments();
@@ -142,7 +143,7 @@ public sealed class MainWindow : Window
             if(subtitles.CommentDisplayedByPlayer)value=value with{Status="MPC-BEで実況字幕を表示中",Detail=value.Detail+"\n二重表示を避けるためNicoBEの描画を保留しています。"};
             else if(subtitles.AwaitingSuppression)value=value with{Status="字幕の切り替え待ち"};
             playbackPanel.SetCommentState(value);status.Text=value.Status;details.Text=value.Detail;
-        },subtitles.SetSource,selection:selected,position:()=>engine.MediaPosition);
+        },subtitles.SetSource,selection:selected,position:()=>engine.MediaPosition,droppedAss:droppedAss);
         commentSession=session;await session.StartAsync();
     }
     void OnMessage(uint code,string value)
@@ -237,7 +238,7 @@ public sealed class MainWindow : Window
         {gpuRecoveryAttempts=0;reportedErrors.Remove("gpu-error");}
         if(now-lastStats>=5 && mpc.Connected)
         {
-            lastStats=now;var pacing=overlay.GetPacingStats();TraceLog.Write($"sync pid={PlayerId} media={engine.MediaPosition:F3} motion={engine.MotionSeconds:F3} playing={engine.Playing} active={engine.Active.Count} dropped={engine.Dropped} gpuFps={gpu.Fps:F2} refreshHz={display.RefreshHz:F3} targetFps={display.TargetFps:F3} divisor={display.Divisor} outputSync={pacing.OutputSync} frameMeanMs={pacing.MeanMs:F3} frameP95Ms={pacing.P95Ms:F3} frameMaxMs={pacing.MaxMs:F3} presentBusy={pacing.Busy} cpuMs={gpu.CpuMs:F3} cacheMs={gpu.CacheMs:F3} pending={gpu.Pending} error=0x{gpu.Error:X8}");
+            lastStats=now;var pacing=overlay.GetPacingStats();TraceLog.Write($"sync pid={PlayerId} media={engine.MediaPosition:F3} motion={engine.MotionSeconds:F3} playing={engine.Playing} active={engine.Active.Count} dropped={engine.Dropped} gpuFps={gpu.Fps:F2} refreshHz={display.RefreshHz:F3} targetFps={display.TargetFps:F3} prepareBudgetMs={display.PreparationMs:F2} outputSync={pacing.OutputSync} frameMeanMs={pacing.MeanMs:F3} frameP95Ms={pacing.P95Ms:F3} frameMaxMs={pacing.MaxMs:F3} presentBusy={pacing.Busy} cpuMs={gpu.CpuMs:F3} cacheMs={gpu.CacheMs:F3} pending={gpu.Pending} error=0x{gpu.Error:X8}");
         }
     }
     void WireCommentPanel()
@@ -245,6 +246,9 @@ public sealed class MainWindow : Window
         playbackPanel.SourceChanged+=(source,on)=>commentSession?.Choose(source,on);
         playbackPanel.CommonChanged+=(name,on)=>CommonSettingRequested?.Invoke(name,on);
         playbackPanel.FetchRequested+=force=>{if(commentSession!=null)_=commentSession.FetchAsync(force);};
+        playbackPanel.DropCommentary=(path)=>commentSession is {} session
+            ? session.DropAssAsync(path,subtitles.TakeOverCommentary)
+            : Task.FromResult<string?>("再生中の動画で実況字幕を指定してください。");
     }
     void StopLiveComments(){commentSession?.Dispose();commentSession=null;}
     void PublishScene()

@@ -90,9 +90,59 @@ internal static class PlaybackLifecycleTest
             Check(log.Contains("comment-read-failed file=invalid.mp4")&&log.Contains("System.IO.InvalidDataException")
                 &&log.Contains("System.IO.IOException: inner-read-test")&&log.Contains("PlaybackLifecycleTest"),
                 "Read failure log includes input file, exception type, inner exception and stack trace");
+            CheckCommentaryDrop(root,service,Context,Check);
             Paths.WriteJson("playback-lifecycle-test.json",new{passed=true,checks});return 0;
         }
         catch(Exception ex){Paths.WriteJson("playback-lifecycle-test.json",new{passed=false,checks,error=ex.ToString()});return 1;}
         finally{SynchronizationContext.SetSynchronizationContext(prior);}
+    }
+
+    static void CheckCommentaryDrop(string root,PastLogService service,Func<string,CommentMediaContext> context,Action<bool,string> check)
+    {
+        string ass=Path.Combine(root,"replacement.ASS"),ssa=Path.Combine(root,"replacement.ssa"),normal=Path.Combine(root,"subtitles.ssa");
+        AssComments.Write(ass,new[]{new Comment(9,"新しいASS", "#FFFFFF",1,CommentPosition.Top)},CancellationToken.None);
+        const string legacy="""
+            [Script Info]
+            Title: NicoBE Comments
+            ScriptType: v4.00
+            [V4 Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+            Style: NicoBE_Em_1.33,MS Gothic,48,255,255,0,0,0,0,1,1,0,5,0,0,0,0,128
+            [Events]
+            Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: Marked=0,0:00:09.00,0:00:14.00,NicoBE_Em_1.33,,0,0,0,,新しいSSA
+            """;
+        File.WriteAllText(ssa,legacy,System.Text.CodePagesEncodingProvider.Instance.GetEncoding(932)!);
+        File.WriteAllText(normal,legacy.Replace("NicoBE Comments","Conversation").Replace("NicoBE_Em_1.33","Default"));
+        var data=new System.Windows.DataObject(System.Windows.DataFormats.FileDrop,new[]{ass});
+        check(PlaybackPanelWindow.CommentaryDropPath(data)==ass,"Panel accepts one ASS file from the drop payload");
+        data.SetData(System.Windows.DataFormats.FileDrop,new[]{ass,ssa});
+        check(PlaybackPanelWindow.CommentaryDropPath(data)==null,"Panel refuses ambiguous multiple-file drops");
+
+        IReadOnlyList<Comment> rendered=Array.Empty<Comment>();int changes=0,takeovers=0;
+        var engine=new CommentEngine(new());
+        using var session=new PlaybackCommentSession("original.mp4",new(){AutoFetchPastLogs=false},(comments,reset,_)=>
+        {
+            rendered=comments;changes++;
+            if(reset)engine.SetComments(comments);else engine.UpdateComments(comments);
+        },_=>{},_=>{},service,loadContext:(file,_,_)=>context(file));
+        Wait(session.StartAsync());engine.OnPosition(10,0);
+        check(rendered.Single().Text=="original.mp4","Original log is displayed before drop");
+        Action takeOver=()=>takeovers++;
+        var drop=session.DropAssAsync(ass,takeOver);Wait(drop);
+        check(drop.Result==null&&session.Selection.Ass&&!session.Selection.Saved&&rendered.Single().Text=="新しいASS"
+            &&engine.MediaPosition==10&&engine.Active.Any(c=>c.Comment.Text=="新しいASS"),"ASS replaces the scene at the existing playback position");
+        drop=session.DropAssAsync(ssa,takeOver);Wait(drop);
+        check(drop.Result==null&&rendered.Single() is {Text:"新しいSSA",Color:"#FF0000",Position:CommentPosition.Top}
+            &&engine.MediaPosition==10,"SSA v4 drop uses its own color and position and preserves playback position");
+        int before=changes;
+        var ordinary=session.DropAssAsync(normal,takeOver);Wait(ordinary);
+        var missing=session.DropAssAsync(Path.Combine(root,"missing.ass"),takeOver);Wait(missing);
+        check(ordinary.Result!=null&&missing.Result!=null&&changes==before&&takeovers==2&&rendered.Single().Text=="新しいSSA",
+            "Ordinary subtitles and unreadable files leave the existing scene and subtitle selection untampered");
+        using var next=new PlaybackCommentSession("next.mp4",new(){AutoFetchPastLogs=false},(comments,_,_)=>rendered=comments,
+            _=>{},_=>{},service,loadContext:(file,_,_)=>context(file));
+        Wait(next.StartAsync());
+        check(rendered.Single().Text=="next.mp4","New video does not inherit the dropped commentary");
     }
 }

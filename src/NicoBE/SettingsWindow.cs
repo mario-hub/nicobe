@@ -38,6 +38,7 @@ public sealed class SettingsWindow : Window
     readonly CheckBox keepPlaybackSpeed=new() {Content="オン",FontSize=16};
     readonly CheckBox commentsVisible=new() {Content="表示",FontSize=16};
     readonly Slider size=new(),spacing=new(),speed=new(),advance=new(),opacity=new(),fixedTime=new(),maximumComments=new();
+    readonly Slider frameRate=new();
     readonly TextBlock error=new() {FontSize=14,TextWrapping=TextWrapping.Wrap,Visibility=Visibility.Collapsed,Margin=new Thickness(0,8,0,0)};
     internal TabControl Tabs {get;}=new();
     readonly TabItem diagnosticsTab=new() {Header="診断"};
@@ -128,7 +129,25 @@ public sealed class SettingsWindow : Window
         body.Children.Add(SliderField("不透明度",opacity,10,100,5,current.Opacity*100,v=>$"{v:0} %","文字・縁取り・影の濃さを調整します。"));
         body.Children.Add(SliderField("固定コメントの表示時間",fixedTime,1,30,1,current.FixedCommentSeconds,v=>$"{v:0} 秒","上・下固定コメントを表示する時間です。"));
         body.Children.Add(SliderField("同時表示数の上限",maximumComments,1,300,1,current.MaxVisibleComments,v=>$"{v:0} 件","同時に表示するコメント数を制限します。"));
+        body.Children.Add(FrameRateField(current.CommentFrameRate));
         Loaded+=(_,_)=>Dispatcher.BeginInvoke(()=>{if(IsVisible)ShowFirstRunGuide();},System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+    FrameworkElement FrameRateField(int selected)
+    {
+        var row=new DockPanel();
+        var value=new TextBlock{Width=96,Margin=new Thickness(16,0,0,0),TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
+        DockPanel.SetDock(value,Dock.Right);row.Children.Add(value);
+        frameRate.Minimum=0;frameRate.Maximum=Config.FrameRates.Count-1;frameRate.TickFrequency=1;
+        frameRate.SmallChange=frameRate.LargeChange=1;frameRate.IsSnapToTickEnabled=true;
+        frameRate.Value=Array.IndexOf(Config.FrameRates.ToArray(),selected);
+        void UpdateValue()
+        {
+            value.Text=$"{Config.FrameRates[(int)frameRate.Value]} FPS";
+            System.Windows.Automation.AutomationProperties.SetItemStatus(frameRate,value.Text);
+        }
+        System.Windows.Automation.AutomationProperties.SetName(frameRate,"コメントのフレームレート");
+        frameRate.ValueChanged+=(_,_)=>UpdateValue();UpdateValue();row.Children.Add(frameRate);
+        return Row("フレームレート",row,"画面の更新頻度が上限です。文字の準備時間は自動で調整します。");
     }
     internal void ShowFirstRunGuide()
     {
@@ -214,6 +233,7 @@ public sealed class SettingsWindow : Window
             candidate.CommentPreference=preference.SelectedIndex==1?"ASS":"Original";
             candidate.FontSizePercent=size.Value;candidate.LineSpacingPercent=spacing.Value;candidate.ScrollSpeedPercent=speed.Value;candidate.AdvanceSeconds=advance.Value;
             candidate.Opacity=opacity.Value/100;candidate.FixedCommentSeconds=fixedTime.Value;candidate.MaxVisibleComments=(int)maximumComments.Value;
+            candidate.CommentFrameRate=Config.FrameRates[(int)frameRate.Value];
             ng.SaveTo(candidate);
             candidate.Validate(false);
             SettingsCommit.Save(candidate,autostart.IsChecked==true,originalStartup,startup,persist);

@@ -25,8 +25,9 @@ public sealed class OverlayWindow
         typeface=new Typeface(new FontFamily(config.FontFamily),FontStyles.Normal,FontWeight.FromOpenTypeWeight(config.FontWeight),FontStretches.Normal);
         int hr=GpuNative.NicoCreateStyledWithShadow(config.FontFamily,config.FontWeight,config.ColorEmoji?1:0,(float)config.Opacity,(float)config.OutlineWidth,(float)config.ShadowOffset,out renderer);
         if(hr<0)throw new Exception($"GPU描画を初期化できません (0x{hr:X8})。Direct3D 11のハードウェア描画が必要です。");
+        SetFrameRate(renderer);
         engine.Measure=Measure;
-        TraceLog.Write("GPU hardware renderer: "+GetStats().Adapter+"; target=display refresh / integer divisor; presentation=output-vblank, nonblocking");
+        TraceLog.Write("GPU hardware renderer: "+GetStats().Adapter+"; presentation=output-vblank, nonblocking");
     }
     public void RefreshFont()
     {
@@ -34,6 +35,7 @@ public sealed class OverlayWindow
         {
             // Alpha changes do not invalidate glyphs or restart their movement.
             if(renderer!=0 && GpuNative.NicoSetOpacity(renderer,(float)config.Opacity)<0)throw new Exception("不透明度を反映できませんでした。");
+            if(renderer!=0)SetFrameRate(renderer);
             return;
         }
         RecreateRenderer();
@@ -43,8 +45,14 @@ public sealed class OverlayWindow
         var updated=new Typeface(new FontFamily(config.FontFamily),FontStyles.Normal,FontWeight.FromOpenTypeWeight(config.FontWeight),FontStretches.Normal);
         int hr=GpuNative.NicoCreateStyledWithShadow(config.FontFamily,config.FontWeight,config.ColorEmoji?1:0,(float)config.Opacity,(float)config.OutlineWidth,(float)config.ShadowOffset,out var replacement);
         if(hr<0)throw new Exception($"GPU描画を初期化できません (0x{hr:X8})。");
+        SetFrameRate(replacement);
         if(renderer!=0)GpuNative.NicoDestroy(renderer);
         renderer=replacement;typeface=updated;renderedFont=config.FontFamily;renderedWeight=config.FontWeight;renderedOutline=config.OutlineLevel;renderedShadow=config.ShadowLevel;renderedColorEmoji=config.ColorEmoji;widths.Clear();
+    }
+    void SetFrameRate(nint target)
+    {
+        int hr=GpuNative.NicoSetFrameRate(target,(uint)config.CommentFrameRate);
+        if(hr<0)TraceLog.Write($"frame-rate-setting-failed hr=0x{hr:X8}");
     }
     (double Width,double Height,object? Visual) Measure(Comment comment)
     {
@@ -91,7 +99,7 @@ public static class GpuNative
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
     public struct Stats {public double Fps,CpuMs,CacheMs;public int Visible,Pending;public uint Error;public int Hardware;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=128)]public string Adapter;}
     [StructLayout(LayoutKind.Sequential)]
-    public struct DisplayStats {public double RefreshHz,TargetFps;public uint Divisor;}
+    public struct DisplayStats {public double RefreshHz,TargetFps,PreparationMs;}
     [StructLayout(LayoutKind.Sequential)]
     public struct PacingStats {public double MeanMs,P95Ms,MaxMs;public uint Busy;public int OutputSync;}
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
@@ -103,6 +111,7 @@ public static class GpuNative
     [DllImport(Library,CallingConvention=CallingConvention.Cdecl,CharSet=CharSet.Unicode)]public static extern int NicoCreateStyledWithShadow(string font,int weight,int colorEmoji,float opacity,float outlineWidth,float shadowOffset,out nint renderer);
     [DllImport(Library,CallingConvention=CallingConvention.Cdecl)]public static extern void NicoDestroy(nint renderer);
     [DllImport(Library,CallingConvention=CallingConvention.Cdecl)]public static extern int NicoSetOpacity(nint renderer,float opacity);
+    [DllImport(Library,CallingConvention=CallingConvention.Cdecl)]public static extern int NicoSetFrameRate(nint renderer,uint fps);
     [DllImport(Library,CallingConvention=CallingConvention.Cdecl)]static extern int NicoValidateOpacity(out int checks);
     internal static int RunOpacityTest()
     {
@@ -121,8 +130,8 @@ public static class GpuNative
     internal static int RunFrameSyncTest()
     {
         int hr=NicoValidateFrameSync(out int checks);
-        bool passed=hr>=0&&checks==36;
-        Paths.WriteJson("frame-sync-test.json",new{passed,checks,hresult=$"0x{hr:X8}",kind="Rate/divisor, notification, visible-only polling, independent monitors, output-vblank, hidden composition initialization/resize/recreation; full video playback not tested"});
+        bool passed=hr>=0&&checks==37;
+        Paths.WriteJson("frame-sync-test.json",new{passed,checks,hresult=$"0x{hr:X8}",kind="Selected frame rate, vblank cadence, automatic preparation budget, display notifications and offscreen composition; full video playback not tested"});
         return passed?0:1;
     }
     [DllImport(Library,CallingConvention=CallingConvention.Cdecl,CharSet=CharSet.Unicode)]static extern int NicoValidateColorEmoji(string colorPng,string monoPng,out int checks);

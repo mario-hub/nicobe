@@ -27,7 +27,7 @@ static double Now() { static double f=[] { LARGE_INTEGER n;QueryPerformanceFrequ
 struct Item { int id;float x,y,size;unsigned color;float velocity,remaining;const wchar_t* text; };
 struct Sprite { int id;float x,y,size;unsigned color;float velocity,remaining;std::wstring text; };
 struct Stats { double fps,cpuMs,cacheMs;int visible,pending;unsigned error;int hardware;wchar_t adapter[128]; };
-struct DisplayStats {double refreshHz,targetFps;unsigned divisor;};
+struct DisplayStats {double refreshHz,targetFps,preparationMs;};
 struct PacingStats {double meanMs,p95Ms,maxMs;unsigned busy;int outputSync;};
 struct Bench { double gpuMeanMs,gpuP95Ms,cpuMeanMs,coldMs,pacedFps;int count,width,height,frames;wchar_t adapter[128]; };
 struct ComScope { HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);~ComScope(){if(SUCCEEDED(hr))CoUninitialize();} };
@@ -252,7 +252,8 @@ public:
     std::mutex gate;std::condition_variable initialized;std::atomic<bool> stop=false;bool ready=false;HRESULT initError=S_OK;
     HWND player=nullptr;bool enabled=false,moving=false;double stamp=0,lease=0;std::vector<Sprite> scene;Stats stats{};
     unsigned visibilityEpoch=0;bool hideRequested=false;
-    DisplayStats displayStats{0,60,1};
+    UINT requestedFps=60;
+    DisplayStats displayStats{0,60,3};
     PacingStats pacingStats{};
     std::wstring font;float opacity,outlineWidth,shadowOffset;DWRITE_FONT_WEIGHT fontWeight;bool colorEmoji;std::thread thread;
     Renderer(const wchar_t* family,float alpha,DWRITE_FONT_WEIGHT weight,bool color,float stroke=2.5f,float shadow=0):font(family),opacity(alpha),outlineWidth(stroke),shadowOffset(shadow),fontWeight(weight),colorEmoji(color) {thread=std::thread([this]{Run();});std::unique_lock lock(gate);initialized.wait(lock,[this]{return ready;});active++;}
@@ -268,14 +269,17 @@ public:
             Timer timer;double deadline=Now(),sampleStart=deadline,lastFrame=0;int frames=0,presents=0;unsigned busy=0;double cpu=0,cacheTime=0;HWND owner=nullptr;RECT previous{};
             ComPtr<IDXGIOutput> syncOutput;std::vector<double> frameIntervals;
             std::future<DisplaySource> displayRead;HMONITOR readingMonitor=nullptr;unsigned readingRevision=0;
+            RefreshCadence cadence;UINT previousFps=60;
             while(!stop) {
                 MSG message;while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
-                HWND host;bool show,animate,hide;unsigned epoch;double timestamp,alive;std::vector<Sprite> items;
-                {std::lock_guard lock(gate);host=player;show=enabled;animate=moving;timestamp=stamp;alive=lease;items=scene;epoch=visibilityEpoch;hide=hideRequested;hideRequested=false;g.opacity=opacity;}
+                HWND host;bool show,animate,hide;unsigned epoch;UINT fps;double timestamp,alive;std::vector<Sprite> items;
+                {std::lock_guard lock(gate);host=player;show=enabled;animate=moving;timestamp=stamp;alive=lease;items=scene;epoch=visibilityEpoch;hide=hideRequested;hideRequested=false;g.opacity=opacity;fps=requestedFps;}
+                bool fpsChanged=fps!=previousFps;
+                if(fpsChanged){previousFps=fps;cadence={};lastFrame=0;frameIntervals.clear();deadline=Now();}
                 if(hide&&IsWindowVisible(window))ShowWindow(window,SW_HIDE);
                 double now=Now();RECT rect{};POINT point{};HWND video=host?GetDlgItem(host,59648):nullptr;
                 show=show && now-timestamp<2 && host && IsWindow(host) && IsWindowVisible(host) && !IsIconic(host) && video && GetClientRect(video,&rect) && rect.right>20 && rect.bottom>20 && ClientToScreen(video,&point);
-                int pending=0;
+                int pending=0;double target=fps;bool outputSync=false;
                 if(show) {
                     rect.left=point.x;rect.top=point.y;rect.right+=point.x;rect.bottom+=point.y;
                     if(owner!=host){SetWindowLongPtrW(window,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(host));owner=host;}
@@ -292,16 +296,17 @@ public:
                     }
                     g.Resize(rect.right-rect.left,rect.bottom-rect.top);
                     HMONITOR monitor=MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST);
+                    bool timingChanged=first||fpsChanged||monitor!=timing.monitor;
                     // QueryDisplayConfig can enter the display driver. Keep that work
                     // off the animation thread and discard results made stale by a
                     // monitor move or another display-change notification.
                     if(displayRead.valid() && displayRead.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
                         auto source=displayRead.get();RefreshRate rate=source.rate;
                         if(timing.CanApply(readingMonitor,readingRevision,monitor)) {
-                            if(monitor!=timing.monitor || rate.numerator!=timing.rate.numerator || rate.denominator!=timing.rate.denominator){lastFrame=0;frameIntervals.clear();}
+                            if(monitor!=timing.monitor || rate.numerator!=timing.rate.numerator || rate.denominator!=timing.rate.denominator)
+                            {lastFrame=0;frameIntervals.clear();timingChanged=true;}
                             syncOutput=source.output;
                             timing.Updated(monitor,now,rate);
-                            std::lock_guard lock(gate);displayStats={rate.Hz(),rate.Target(),rate.Divisor()};
                         }
                     }
                     if(!displayRead.valid() && timing.NeedsRefresh(true,first,monitor,now)) {
@@ -311,15 +316,24 @@ public:
                     // A composition swap chain's latency event can follow the primary
                     // display, even on a different output. Wait on this output instead.
                     if(monitor!=timing.monitor)syncOutput.Reset();
-                    if(syncOutput) {
-                        for(UINT tick=0;tick<timing.rate.Divisor()&&!stop;tick++) {
+                    RefreshRate activeRate=monitor==timing.monitor?timing.rate:RefreshRate{};
+                    target=activeRate.Target(fps);
+                    double budget=PreparationBudgetMs(target);
+                    if(timingChanged) {
+                        cadence={};
+                        std::lock_guard lock(gate);displayStats={activeRate.Hz(),target,budget};
+                    }
+                    if(syncOutput&&activeRate.Known()) {
+                        UINT waitTicks=cadence.Next(activeRate,fps);
+                        for(UINT tick=0;tick<waitTicks&&!stop;tick++) {
                             if(FAILED(syncOutput->WaitForVBlank())){syncOutput.Reset();break;}
                         }
+                        outputSync=syncOutput!=nullptr;
                     }
                     if(stop)break;
                     {std::lock_guard lock(gate);if(!enabled||player!=host||epoch!=visibilityEpoch)continue;animate=moving;timestamp=stamp;alive=lease;items=scene;}
                     g.frame++;
-                    double began=Now();pending=g.Prepare(items,3.0);cacheTime+=(Now()-began)*1000;
+                    double began=Now();pending=g.Prepare(items,budget);cacheTime+=(Now()-began)*1000;
                     g.Draw(items,std::min(std::max(0.,Now()-timestamp),alive),animate);
                     // Do not add another wait tied to the primary display. A busy
                     // queue drops this submission; the next frame uses current time.
@@ -349,10 +363,10 @@ public:
                     double mean=0;for(double span:frameIntervals)mean+=span;
                     if(!frameIntervals.empty())mean/=frameIntervals.size();std::sort(frameIntervals.begin(),frameIntervals.end());
                     std::lock_guard lock(gate);stats.fps=frames/(now-sampleStart);stats.cpuMs=presents?cpu/presents:0;stats.cacheMs=presents?cacheTime/presents:0;stats.visible=show?static_cast<int>(items.size()):0;stats.pending=pending;
-                    pacingStats={mean,frameIntervals.empty()?0:frameIntervals[frameIntervals.size()*95/100],frameIntervals.empty()?0:frameIntervals.back(),busy,show&&syncOutput?1:0};
+                    pacingStats={mean,frameIntervals.empty()?0:frameIntervals[frameIntervals.size()*95/100],frameIntervals.empty()?0:frameIntervals.back(),busy,outputSync?1:0};
                     frames=presents=0;busy=0;cpu=cacheTime=0;sampleStart=now;frameIntervals.clear();
                 }
-                if(!show||!syncOutput){deadline+=1./(show?timing.rate.Target():60.);if(deadline<now)deadline=now;timer.Until(deadline);}
+                if(!outputSync){deadline+=1./(show?target:60.);if(deadline<now)deadline=now;timer.Until(deadline);}
                 else deadline=now;
             }
         } catch(HRESULT hr) {std::lock_guard lock(gate);stats.error=static_cast<unsigned>(hr);initError=hr;ready=true;initialized.notify_one();}
@@ -373,6 +387,11 @@ API HRESULT __cdecl NicoCreate(const wchar_t* font,float opacity,Renderer** outp
 API HRESULT __cdecl NicoSetOpacity(Renderer* r,float opacity) {
     if(!r||!std::isfinite(opacity)||opacity<.1f||opacity>1.f)return E_INVALIDARG;
     std::lock_guard lock(r->gate);r->opacity=opacity;return S_OK;
+}
+API HRESULT __cdecl NicoSetFrameRate(Renderer* r,UINT fps) {
+    if(!r)return E_INVALIDARG;
+    switch(fps){case 30:case 60:case 72:case 75:case 90:case 120:case 144:break;default:return E_INVALIDARG;}
+    std::lock_guard lock(r->gate);r->requestedFps=fps;return S_OK;
 }
 API HRESULT __cdecl NicoValidateOpacity(int* checks) {
     if(!checks)return E_POINTER;*checks=0;
@@ -409,13 +428,21 @@ API HRESULT __cdecl NicoValidateFrameSync(int* checks) {
     if(!checks)return E_POINTER;*checks=0;ComScope com;HWND window=nullptr;DisplayTiming timing;
     try {
         auto verify=[&](bool ok){if(!ok)throw E_FAIL;(*checks)++;};
-        struct Case {UINT n,d,divisor;double target;};
-        const Case cases[]={{0,0,1,60},{50,1,1,50},{59,1,1,59},{60000,1001,1,60000./1001},
-            {60,1,1,60},{75,1,1,75},{119,1,1,119},{120000,1001,1,120000./1001},
-            {120,1,2,60},{144,1,2,72},{165,1,2,82.5},{180,1,3,60},{240,1,4,60},{300,1,5,60},{360,1,6,60},{480,1,8,60}};
-        for(const auto& c:cases){RefreshRate rate{c.n,c.d};verify(rate.Divisor()==c.divisor && std::abs(rate.Target()-c.target)<.00001);}
+        struct Case {UINT n,d,fps,frames,ticks;double target;};
+        const Case cases[]={{0,0,90,3,3,90},{50,1,60,3,3,50},{60000,1001,60,3,3,60000./1001},
+            {60,1,30,3,6,30},{75,1,60,4,5,60},{75,1,75,4,4,75},{144,1,60,5,12,60},
+            {144,1,72,3,6,72},{144,1,90,5,8,90},{144,1,120,5,6,120},{144,1,144,3,3,144},
+            {120,1,144,3,3,120},{120000,1001,60,1001,2000,60},{240,1,60,3,12,60}};
+        for(const auto& c:cases){
+            RefreshRate rate{c.n,c.d};RefreshCadence cadence;UINT ticks=0;
+            for(UINT frame=0;frame<c.frames;frame++)ticks+=cadence.Next(rate,c.fps);
+            verify(ticks==c.ticks&&std::abs(rate.Target(c.fps)-c.target)<.00001);
+        }
+        verify(PreparationBudgetMs(30)==3.0&&PreparationBudgetMs(60)==3.0);
+        verify(std::abs(PreparationBudgetMs(144)-250./144)<.00001&&std::abs(PreparationBudgetMs(120)-250./120)<.00001);
+        verify(PreparationBudgetMs(75)==3.0&&PreparationBudgetMs(90)<3.0);
         RefreshRate actual=ReadRefreshRate(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY));
-        verify(actual.Known()&&actual.Target()>0&&actual.Divisor()>=1);
+        verify(actual.Known()&&actual.Target()>0&&actual.Target()<=60);
         auto source=ReadDisplaySource(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY));
         verify(source.output&&SUCCEEDED(source.output->WaitForVBlank()));
         auto a=reinterpret_cast<HMONITOR>(1),b=reinterpret_cast<HMONITOR>(2);
@@ -423,9 +450,9 @@ API HRESULT __cdecl NicoValidateFrameSync(int* checks) {
         verify(timing.NeedsRefresh(true,true,a,0));timing.Updated(a,0,{75,1});
         verify(!timing.NeedsRefresh(true,false,a,4.999)&&timing.NeedsRefresh(true,false,a,5));
         verify(timing.NeedsRefresh(true,false,b,1));
-        DisplayTiming other;other.Updated(b,0,{144,1});verify(timing.rate.Target()==75&&other.rate.Target()==72);
+        DisplayTiming other;other.Updated(b,0,{144,1});verify(timing.rate.Target(120)==75&&other.rate.Target(120)==120);
         timing.Invalidate();verify(timing.NeedsRefresh(true,false,a,1)&&!timing.NeedsRefresh(false,false,a,6));
-        timing.Updated(a,1,{165,1});verify(timing.rate.Target()==82.5&&other.rate.Target()==72);
+        timing.Updated(a,1,{165,1});verify(timing.rate.Hz()==165&&other.rate.Hz()==144);
         verify(timing.CanApply(a,timing.revision,a)&&!timing.CanApply(a,timing.revision,b));
         unsigned oldRevision=timing.revision;timing.Invalidate();verify(!timing.CanApply(a,oldRevision,a));
         timing.Updated(a,1,{165,1});

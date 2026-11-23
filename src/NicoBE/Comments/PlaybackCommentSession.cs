@@ -28,6 +28,9 @@ internal sealed class PlaybackCommentSession:IDisposable
     Task liveTail=Task.CompletedTask;
     CancellationTokenSource? renderCancellation;
     int renderRevision,rendering;
+    CancellationTokenSource? dropCancellation;
+    internal IReadOnlyList<Comment>? DroppedAss {get;private set;}
+    IReadOnlyList<Comment> EffectiveAss=>DroppedAss??context?.Ass??(IReadOnlyList<Comment>)Array.Empty<Comment>();
     readonly CommentSourceSelection selection;
     internal CommentSourceSelection Selection=>selection;
     readonly DispatcherTimer autoTimer;
@@ -44,10 +47,11 @@ internal sealed class PlaybackCommentSession:IDisposable
     (bool Saved,bool Embedded,bool Past,bool Ass) previous;
     public PlaybackCommentSession(string file,Config config,Action<IReadOnlyList<Comment>,bool,bool> display,
         Action<PanelCommentState> state,Action<AssSubtitle?> subtitle,PastLogService? service=null,CommentSourceSelection? selection=null,Func<double>? position=null,
-        Func<string,Config,CancellationToken,CommentMediaContext>? loadContext=null)
+        Func<string,Config,CancellationToken,CommentMediaContext>? loadContext=null,IReadOnlyList<Comment>? droppedAss=null)
     {
         this.file=file;this.config=config;this.display=display;this.state=state;this.subtitle=subtitle;
         this.selection=selection??new();this.position=position;
+        DroppedAss=droppedAss;
         this.loadContext=loadContext??CommentMediaContext.Load;
         this.service=service??PastLogService.Shared;dispatcher=Dispatcher.CurrentDispatcher;
         autoTimer=new DispatcherTimer(DispatcherPriority.Background,dispatcher);autoTimer.Tick+=(_,_)=>{autoTimer.Stop();_=FetchAsync(false,true);};
@@ -202,7 +206,7 @@ internal sealed class PlaybackCommentSession:IDisposable
     }
     bool SavedAvailable=>savedAvailable;
     bool PastAvailable=>pastAvailable;
-    bool CanAutoFetch=>config.AutoFetchPastLogs&&localReady&&!SavedAvailable&&!embeddedAvailable&&context?.Ass.Count==0;
+    bool CanAutoFetch=>config.AutoFetchPastLogs&&localReady&&!SavedAvailable&&!embeddedAvailable&&EffectiveAss.Count==0;
     async Task SetPastAsync(PastLogSnapshot value)
     {
         var token=lifetime.Token;
@@ -221,7 +225,7 @@ internal sealed class PlaybackCommentSession:IDisposable
         past=context?.Recording is {} latest?value with{Range=PastLogRange.For(latest)}:value;
         apiMatches=prepared.index;pastAvailable=prepared.available;
     }
-    void SelectAutomatic()=>selection.Automatic(SavedAvailable,PastAvailable,context?.Ass.Count>0,past?.Stable==true,config.CommentPreference,embeddedAvailable);
+    void SelectAutomatic()=>selection.Automatic(SavedAvailable,PastAvailable,EffectiveAss.Count>0,past?.Stable==true,config.CommentPreference,embeddedAvailable);
     async Task RenderAsync(bool reset)
     {
         if(disposed)return;SelectAutomatic();
@@ -232,7 +236,7 @@ internal sealed class PlaybackCommentSession:IDisposable
         var local=current.Saved?saved.Values.ToArray():Array.Empty<SourceComment>();
         var embedded=current.Embedded?context?.Embedded??new():new List<SourceComment>();
         var remote=current.Past?past?.Comments??new():new List<SourceComment>();
-        var ass=context?.Ass??new();long zero=Zero;int mine=++renderRevision;
+        var ass=EffectiveAss;long zero=Zero;int mine=++renderRevision;
         renderCancellation?.Cancel();
         using var cancellation=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         renderCancellation=cancellation;var token=cancellation.Token;rendering++;
@@ -255,6 +259,66 @@ internal sealed class PlaybackCommentSession:IDisposable
         finally{rendering--;if(ReferenceEquals(renderCancellation,cancellation))renderCancellation=null;}
     }
     public Task Choose(string source,bool on){if(disposed)return Task.CompletedTask;selection.Choose(source,on);return RenderAsync(true);}
+    internal async Task<string?> DropAssAsync(string path,Action? takeOverSubtitle=null)
+    {
+        if(disposed)return null;
+        dropCancellation?.Cancel();
+        using var request=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        dropCancellation=request;
+        var token=request.Token;
+        try
+        {
+            var comments=await Task.Run(()=>ReadDroppedAss(path,token),token);
+            if(disposed||token.IsCancellationRequested)return null;
+            if(comments==null)return "実況用のASS／SSAとして認識できませんでした。";
+            if(comments.Count==0)return "表示できるコメントがありません。";
+
+            DroppedAss=comments;
+            selection.Choose("ass",true);
+            takeOverSubtitle?.Invoke();
+            Schedule();
+            await RenderAsync(true);
+            return null;
+        }
+        catch(OperationCanceledException) when(token.IsCancellationRequested){return null;}
+        catch(Exception ex)
+        {
+            if(disposed||token.IsCancellationRequested)return null;
+            TraceLog.Write($"dropped-comment-read-failed file={path}{Environment.NewLine}{ex}");
+            return "実況字幕を読み込めませんでした。";
+        }
+        finally{if(ReferenceEquals(dropCancellation,request))dropCancellation=null;}
+    }
+
+    static List<Comment>? ReadDroppedAss(string path,CancellationToken token)
+    {
+        const int maxBytes=64*1024*1024;
+        if(Path.GetExtension(path).ToLowerInvariant() is not (".ass" or ".ssa"))return null;
+        using var stream=File.OpenRead(path);
+        if(stream.Length>maxBytes)throw new InvalidDataException("実況字幕が大きすぎます。");
+        string ReadText(System.Text.Encoding encoding)
+        {
+            using var reader=new StreamReader(stream,encoding,detectEncodingFromByteOrderMarks:true,leaveOpen:true);
+            var document=new System.Text.StringBuilder();
+            var buffer=new char[8192];
+            int count;
+            while((count=reader.Read(buffer,0,buffer.Length))>0)
+            {
+                token.ThrowIfCancellationRequested();
+                if(document.Length+count>maxBytes)throw new InvalidDataException("実況字幕が大きすぎます。");
+                document.Append(buffer,0,count);
+            }
+            return document.ToString();
+        }
+        string text;
+        try{text=ReadText(new System.Text.UTF8Encoding(false,true));}
+        catch(System.Text.DecoderFallbackException)
+        {
+            stream.Position=0;
+            text=ReadText(System.Text.CodePagesEncodingProvider.Instance.GetEncoding(932)!);
+        }
+        return AssCommentClassifier.IsComment(text,token)?AssComments.Read(text,token):null;
+    }
     public void SettingsChanged()
     {
         if(disposed)return;
@@ -306,7 +370,7 @@ internal sealed class PlaybackCommentSession:IDisposable
         if(warning!=null&&past!=null)detail+="\nキャッシュ: "+(past.Complete?"対象時間帯を取得済み":past.Coverage.Count>0?"一部取得済み":"未取得");
         if(localWarning!=null)detail+="\n保存ログ: "+localWarning;
         if(waiting)detail+="\n次回取得可能: "+nextUtc.ToLocalTime().ToString("HH:mm:ss");
-        state(new(config.CommentsVisible,config.AutoFetchPastLogs,SavedAvailable,PastAvailable,context?.Ass.Count>0,
+        state(new(config.CommentsVisible,config.AutoFetchPastLogs,SavedAvailable,PastAvailable,EffectiveAss.Count>0,
             selection.Saved,selection.Past,selection.Ass,eligible,busy,eligible&&!busy&&!waiting&&past?.Stable!=true,text,detail,eligible&&!busy&&!waiting)
             {EmbeddedAvailable=embeddedAvailable,Embedded=selection.Embedded});
     }

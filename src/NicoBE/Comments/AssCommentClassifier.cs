@@ -21,7 +21,7 @@ public static class AssCommentClassifier
         _=>5
     };
 
-    public static bool IsComment(string document)
+    public static bool IsComment(string document, CancellationToken token=default)
     {
         if(document.Length>64*1024*1024)return false;
         bool nico=Match(document,@"(?mi)^Title:\s*NicoBE Comments\s*$");
@@ -33,6 +33,7 @@ public static class AssCommentClassifier
         using var reader=new StringReader(document);
         while(reader.ReadLine() is {} raw)
         {
+            token.ThrowIfCancellationRequested();
             string line=raw.Trim().TrimStart('\uFEFF');
             if(line.StartsWith('[')){section=line;format=Array.Empty<string>();continue;}
             int colon=line.IndexOf(':');if(colon<0)continue;
@@ -43,7 +44,8 @@ public static class AssCommentClassifier
                 if(key.Equals("PlayResY",StringComparison.OrdinalIgnoreCase))double.TryParse(value,NumberStyles.Float,CultureInfo.InvariantCulture,out height);
             }
             if(key.Equals("Format",StringComparison.OrdinalIgnoreCase)){format=value.Split(',').Select(s=>s.Trim()).ToArray();continue;}
-            bool style=section.Equals("[V4+ Styles]",StringComparison.OrdinalIgnoreCase)&&key.Equals("Style",StringComparison.OrdinalIgnoreCase);
+            bool ssa=section.Equals("[V4 Styles]",StringComparison.OrdinalIgnoreCase);
+            bool style=(ssa||section.Equals("[V4+ Styles]",StringComparison.OrdinalIgnoreCase))&&key.Equals("Style",StringComparison.OrdinalIgnoreCase);
             bool dialogue=section.Equals("[Events]",StringComparison.OrdinalIgnoreCase)&&key.Equals("Dialogue",StringComparison.OrdinalIgnoreCase);
             if(!style&&!dialogue)continue;
             if(format.Length==0)return false;
@@ -55,9 +57,8 @@ public static class AssCommentClassifier
                 // Both generators emit a complete base palette, matching primary/secondary
                 // colors and top-left alignment. Fonts, scaling and opacity may vary.
                 string primary=Field("PrimaryColour"),secondary=Field("SecondaryColour");
-                conv&=Colors.Contains(name)&&styles.Add(name)&&Field("Alignment")=="7"
-                    &&Match(primary,@"^&H[0-9a-fA-F]{8}&?$")&&Match(secondary,@"^&H[0-9a-fA-F]{8}&?$")
-                    &&primary.TrimEnd('&')[^6..].Equals(secondary.TrimEnd('&')[^6..],StringComparison.OrdinalIgnoreCase);
+                conv&=Colors.Contains(name)&&styles.Add(name)&&Field("Alignment")== (ssa?"5":"7")
+                    &&SamePaletteColor(primary,secondary,ssa);
                 continue;
             }
             string used=Field("Style"),content=Field("Text");
@@ -70,6 +71,15 @@ public static class AssCommentClassifier
         }
         // A name, footer or movement command alone must never classify ordinary subtitles.
         return hasComment&&(nico||danmaku||(conv&&width is >0 and <=16384&&height is >0 and <=16384&&BaseColors.All(styles.Contains)));
+    }
+
+    static bool SamePaletteColor(string primary,string secondary,bool ssa)
+    {
+        if(ssa&&int.TryParse(primary,NumberStyles.Integer,CultureInfo.InvariantCulture,out int first)
+            &&int.TryParse(secondary,NumberStyles.Integer,CultureInfo.InvariantCulture,out int second))
+            return (first&0xffffff)==(second&0xffffff);
+        return Match(primary,@"^&H[0-9a-fA-F]{8}&?$")&&Match(secondary,@"^&H[0-9a-fA-F]{8}&?$")
+            &&primary.TrimEnd('&')[^6..].Equals(secondary.TrimEnd('&')[^6..],StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsManagementEvent(string content)=>Match(content,

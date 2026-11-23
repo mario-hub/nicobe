@@ -26,6 +26,7 @@ internal sealed class PlaybackPanel : IDisposable
     internal event Action? SpeedChanging;
     internal event Action<double>? SpeedChanged;
     internal event Action? SpeedChangeFinished;
+    internal Func<string,Task<string?>>? DropCommentary {get;set;}
     PanelCommentState? commentState;
     internal void SetCommentState(PanelCommentState value){commentState=value;window?.SetCommentState(value);}
     int generation;
@@ -96,7 +97,7 @@ internal sealed class PlaybackPanel : IDisposable
         {if(window?.IsVisible==true)window.Hide();return;}
         if(window==null)
         {
-            window=new PlaybackPanelWindow(ChangeSpeedAsync,JumpAsync,()=>openSettings?.Invoke());
+            window=new PlaybackPanelWindow(ChangeSpeedAsync,JumpAsync,()=>openSettings?.Invoke(),DropCommentary);
             window.SourceChanged+=(source,on)=>SourceChanged?.Invoke(source,on);
             window.CommonChanged+=(name,on)=>CommonChanged?.Invoke(name,on);
             window.FetchRequested+=force=>FetchRequested?.Invoke(force);
@@ -177,14 +178,15 @@ internal sealed class PlaybackPanelWindow : Window
     internal Button CommentOn {get;}
     internal Button CommentOff {get;}
     readonly TextBlock error=new() {Text="MPC-BEの応答を確認できませんでした。",FontSize=14,TextWrapping=TextWrapping.Wrap,Visibility=Visibility.Collapsed,Margin=new Thickness(4,4,4,0)};
-    int requestGeneration;
+    int requestGeneration,dropGeneration;
     bool busy;
     Rect previous=Rect.Empty;
     double? selectedSpeed;
     bool selectionInitialized;
     nint owner;
     internal nint Handle {get;private set;}
-    internal PlaybackPanelWindow(Func<double,Task<bool>> changeSpeed,Func<int,Task<bool>> jump,Action? openSettings=null)
+    internal PlaybackPanelWindow(Func<double,Task<bool>> changeSpeed,Func<int,Task<bool>> jump,Action? openSettings=null,
+        Func<string,Task<string?>>? dropCommentary=null)
     {
         Title="NicoBE 操作パネル";WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;
         WindowStartupLocation=WindowStartupLocation.Manual;Left=Top=-32000;Width=PreferredWidth;Height=120;
@@ -194,6 +196,46 @@ internal sealed class PlaybackPanelWindow : Window
         var body=new StackPanel();
         var frame=new Border {Background=new SolidColorBrush(Color.FromArgb(246,28,32,38)),BorderBrush=SettingsTheme.Line,
             BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(3),Padding=new Thickness(12,8,12,8),Child=body};Content=frame;
+        if(dropCommentary!=null)
+        {
+            var layers=new Grid();frame.Child=layers;layers.Children.Add(body);
+            var dropHint=new Border
+            {
+                Background=new SolidColorBrush(Color.FromRgb(27,51,55)),BorderBrush=SettingsTheme.Accent,
+                BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(4),
+                IsHitTestVisible=false,Visibility=Visibility.Collapsed,
+                Child=new TextBlock{Text="実況ASS／SSAをここにドロップ",FontSize=16,TextWrapping=TextWrapping.Wrap,
+                    TextAlignment=TextAlignment.Center,VerticalAlignment=VerticalAlignment.Center}
+            };
+            layers.Children.Add(dropHint);
+            AllowDrop=true;
+            void PreviewFile(object sender,DragEventArgs e)
+            {
+                bool valid=CommentaryDropPath(e.Data)!=null&&(e.AllowedEffects&DragDropEffects.Copy)!=0;
+                e.Effects=valid?DragDropEffects.Copy:DragDropEffects.None;
+                dropHint.Visibility=valid?Visibility.Visible:Visibility.Collapsed;
+                e.Handled=true;
+            }
+            PreviewDragEnter+=PreviewFile;
+            PreviewDragOver+=PreviewFile;
+            PreviewDragLeave+=(_,_)=>dropHint.Visibility=Visibility.Collapsed;
+            IsVisibleChanged+=(_,_)=>dropHint.Visibility=Visibility.Collapsed;
+            PreviewDrop+=async (_,e)=>
+            {
+                dropHint.Visibility=Visibility.Collapsed;
+                string? path=CommentaryDropPath(e.Data);
+                bool valid=path!=null&&(e.AllowedEffects&DragDropEffects.Copy)!=0;
+                e.Effects=valid?DragDropEffects.Copy:DragDropEffects.None;
+                e.Handled=true;
+                if(!valid)return;
+                int mine=++dropGeneration;
+                error.Visibility=Visibility.Collapsed;
+                string? message=await dropCommentary(path!);
+                if(mine!=dropGeneration||message==null)return;
+                error.Text=message;
+                error.Visibility=Visibility.Visible;
+            };
+        }
         var toolbar=Row(body,"コメント");
         var masterGroup=new UniformGrid{Columns=2};
         CommentOn=MakeSegment("オン");CommentOff=MakeSegment("オフ");
@@ -333,11 +375,17 @@ internal sealed class PlaybackPanelWindow : Window
         // Execute guards repeated clicks. Keep the button appearance unchanged:
         // the disabled style faded the entire panel on every speed/seek request.
     }
-    internal void CancelPending(){requestGeneration++;SetBusy(false);error.Visibility=Visibility.Collapsed;}
+    internal static string? CommentaryDropPath(IDataObject data)
+    {
+        if(!data.GetDataPresent(DataFormats.FileDrop,false)||data.GetData(DataFormats.FileDrop,false) is not string[] {Length:1} paths)return null;
+        return System.IO.Path.GetExtension(paths[0]).ToLowerInvariant() is ".ass" or ".ssa"?paths[0]:null;
+    }
+    internal void CancelPending(){requestGeneration++;dropGeneration++;SetBusy(false);error.Visibility=Visibility.Collapsed;}
     async Task Execute(Func<Task<bool>> command,Action? onSuccess=null)
     {
         if(busy)return;
         int mine=++requestGeneration;SetBusy(true);error.Visibility=Visibility.Collapsed;
+        error.Text="MPC-BEの応答を確認できませんでした。";
         try
         {
             bool success=await command();

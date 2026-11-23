@@ -26,7 +26,11 @@ foreach ($app in @(@{Name='NicoBE'; Key='NICOBE'; File=$VersionFile}, @{Name='Ni
     $html = Set-PageMarker $html ($app.Key + '_VERSION') ('v' + $entries[0].Version)
     $html = Set-PageMarker $html ($app.Key + '_DATE') $entries[0].Date
     $items = foreach ($entry in $entries) {
-        $changes = foreach ($change in $entry.Changes) { '<li>' + [Net.WebUtility]::HtmlEncode($change) + '</li>' }
+        $changes = foreach ($change in $entry.Changes) {
+            if ($app.Key -eq 'NICOBE' -and $entry.Version -eq '1.0.6' -and
+                $change -eq '文字の準備時間をフレーム間隔に応じて自動調整（最大3ms）') { continue }
+            '<li>' + [Net.WebUtility]::HtmlEncode($change) + '</li>'
+        }
         '<div class="history-entry"><p class="history-heading"><strong>v' + $entry.Version + '</strong><time datetime="' + $entry.Date + '">' + $entry.Date + '</time></p><ul>' + ($changes -join '') + '</ul></div>'
     }
     $history = '<div class="release-history"><p class="history-label">更新履歴</p><div class="history-text" tabindex="0" role="region" aria-label="' + $app.Name + 'の更新履歴">' + ($items -join '') + '</div></div>'
