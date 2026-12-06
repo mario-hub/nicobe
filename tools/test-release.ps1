@@ -124,6 +124,7 @@ try {
         foreach($test in @(
             @('failure','logs/failure-test.json'),@('storage','logs/storage-test.json'),@('pipe','logs/pipe-failure-test.json'),
             @('installer','temp/test-results/installer-test.json'),@('comment-format','temp/test-results/comment-format/result.json'),
+            @('timeline','logs/timeline-test.json'),
             @('ass-style','logs/ass-style-test.json'),@('extra-arguments','logs/extra-arguments-test.json'),@('restart','logs/restart-test.json'),@('ui','temp/test-results/encoder-ui-checks.json'),@('guide','temp/test-results/encoder-guide-test.json'))){
             App-Test ('encoder-'+$test[0]) $encoderBuild 'NicoBE.Encoder.exe' ('--'+$test[0]+'-test') $test[1]
         }
