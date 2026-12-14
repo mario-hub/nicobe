@@ -90,12 +90,17 @@ internal static class PlaybackPanelTest
             Check(hover.Update(true,false,0),"activation reveals the panel on the first polling tick without dwell");
             Check(hover.Update(false,true,.5) && !hover.Update(true,false,.51),"leaving the actual panel hides on the next poll even inside the activation area");
             hover.Update(true,false,2);hover.Update(true,false,2.2);hover.Reset();Check(!hover.Visible,"focus loss or closing resets visibility immediately");
-            var bounds=PlaybackPanelWindow.Bounds(new Rect(-1920,0,1920,1080),new Size(822,153),18);
-            Check(bounds.Left==-1902 && bounds.Bottom==1062 && bounds.Width==822,"placement supports negative monitor coordinates and 150 percent DPI");
-            var activation=PlaybackPanel.ActivationBounds(new Rect(0,0,1920,1080),1);
-            Check(activation.Width==PlaybackPanelWindow.PreferredWidth && activation.Height is >=110 and <=125 && activation.Bottom==1068,"activation area includes comment and fetch rows");
-            activation=PlaybackPanel.ActivationBounds(new Rect(-1920,0,531,1080),1.5);
-            Check(activation.Width==495 && activation.Height is >=290 and <=330 && activation.Left==-1902 && activation.Bottom==1062,"activation area follows wrapping and monitor DPI");
+            var bounds=PlaybackPanelWindow.PanelBounds(new Rect(-1920,0,1920,1080),1.5);
+            Check(bounds.Left==-1902 && bounds.Bottom==1062 && bounds.Width==816 && bounds.Height==180,"normal panel supports negative monitor coordinates and 150 percent DPI");
+            foreach(var (w,h) in new[]{(1920,1080),(531,1080),(640,360),(320,180),(280,92),(800,61)})
+            {
+                var videoRect=new Rect(-1920,0,w,h);
+                var area=PlaybackPanelWindow.PanelBounds(videoRect,1);
+                Check(videoRect.Contains(area) && area.Width==Math.Min(544,Math.Min(w/2,Math.Ceiling(h/2*544d/120)))
+                    && area.Height<=h/2 && Math.Abs(area.Width*120/544-area.Height)<1,
+                    $"panel fits half of each dimension at {w}x{h} without wrapping or enlargement");
+            }
+            Check(PlaybackPanelWindow.PanelBounds(new Rect(0,0,800,0),1).IsEmpty,"empty surface has no hover target");
             var commonChanges=new List<(string,bool)>();window.CommonChanged+=(name,on)=>commonChanges.Add((name,on));
             window.CommentOff.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             window.CommentOn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -119,7 +124,8 @@ internal static class PlaybackPanelTest
             {
                 var content=(FrameworkElement)window.Content;content.Measure(new Size(width,double.PositiveInfinity));
                 int height=(int)Math.Ceiling(content.DesiredSize.Height);content.Arrange(new Rect(0,0,width,height));content.UpdateLayout();
-                if(width==PlaybackPanelWindow.PreferredWidth)Check(height<=125&&Math.Abs(window.SettingsButton.TranslatePoint(new Point(),content).Y-window.CommentOn.TranslatePoint(new Point(),content).Y)<3,"normal panel keeps the settings button on the top row and fits three rows");
+                double factor=width/PlaybackPanelWindow.PreferredWidth;
+                Check(Math.Abs(height-PlaybackPanelWindow.PreferredHeight*factor)<1 && Math.Abs(window.SettingsButton.TranslatePoint(new Point(),content).Y-window.CommentOn.TranslatePoint(new Point(),content).Y)<3,"panel keeps the settings button on the top row and fits three rows");
                 var gearRight=window.SettingsButton.TranslatePoint(new Point(window.SettingsButton.ActualWidth,0),content).X;
                 foreach(var last in new[]{window.JumpButtons[30],window.SpeedButtons[2.5]})
                 {
@@ -127,12 +133,16 @@ internal static class PlaybackPanelTest
                     Check(Math.Abs(gearRight-group.TranslatePoint(new Point(group.ActualWidth,0),content).X)<=1.1,"settings button aligns with seek/speed right edge");
                 }
                 foreach(var button in window.SpeedButtons.Values.Concat(window.JumpButtons.Values).Append(window.SettingsButton))
-                {var point=button.TranslatePoint(new Point(),content);if(point.X<0 || point.X+button.ActualWidth>width || button.ActualWidth<(button==window.SettingsButton?28:55))throw new Exception("Panel button clipped");}
+                {
+                    var box=button.TransformToAncestor(content).TransformBounds(new Rect(button.RenderSize));
+                    if(box.Left<0 || box.Right>width || box.Bottom>height || box.Width+0.01<(button==window.SettingsButton?28:55)*factor)
+                        throw new Exception("Panel button clipped");
+                }
                 var bitmap=new RenderTargetBitmap(width,height,96,96,PixelFormats.Pbgra32);bitmap.Render(content);
                 var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(bitmap));using var output=File.Create(Path.Combine(Paths.Logs,name));png.Save(output);
-                checks.Add($"{width}px layout has readable unclipped buttons");
+                checks.Add($"{width}px layout has unclipped buttons");
             }
-            Render((int)PlaybackPanelWindow.PreferredWidth,"playback-panel.png");Render(330,"playback-panel-narrow.png");
+            Render((int)PlaybackPanelWindow.PreferredWidth,"playback-panel.png");Render(320,"playback-panel-narrow.png");Render(160,"playback-panel-small.png");
             window.SetCommentState(new(true,false,true,false,false,true,false,false,true,true,false,"取得中","テスト",false));
             Render((int)PlaybackPanelWindow.PreferredWidth,"playback-panel-fetching.png");
             nint foreground=Native.GetForegroundWindow();
@@ -158,6 +168,7 @@ internal static class PlaybackPanelTest
             int hoverSettings=0;
             using(var hovering=new PlaybackPanel((_,_)=>true,()=>hoverSettings++))
             {
+                hovering.DropCommentary=_=>Task.FromResult<string?>(null);
                 PlaybackPanelWindow? HoverWindow()=>(PlaybackPanelWindow?)typeof(PlaybackPanel).GetField("window",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(hovering);
                 var pointer=new Native.Point {X=-31960,Y=-31330};
                 Check(Native.GetForegroundWindow()!=host,"test owner has no foreground focus");
@@ -187,6 +198,32 @@ internal static class PlaybackPanelTest
                 Check(HoverWindow()?.IsVisible==false,"hidden player areas do not trigger a panel");
                 hovering.TickAt(host,true,.5,pointer,video);
                 Check(HoverWindow()?.IsVisible==true && IsAbove(cover,HoverWindow()!.Handle),"repeat hover preserves ownership and z-order");
+                Native.SetWindowPos(video,0,0,0,280,92,0x14);
+                hovering.TickAt(host,true,.6,pointer,video);
+                var small=PlaybackPanelWindow.PanelBounds(new Rect(-32000,-32000,280,92),1);
+                pointer=new Native.Point{X=(int)small.Right+10,Y=(int)small.Bottom-5};
+                hovering.TickAt(host,true,.7,pointer,video);
+                Check(!HoverWindow()!.IsVisible,"outside the scaled area the panel stays hidden");
+                pointer.X=(int)small.Left+15;
+                hovering.TickAt(host,true,.8,pointer,video);
+                var smallPanel=HoverWindow()!;
+                Check(smallPanel.IsVisible && Native.GetClientRect(smallPanel.Handle,out var actual)
+                    && actual.Width==small.Width && actual.Height==small.Height,"small audio window uses scaled hover and native hit area");
+                var files=new DataObject();
+                foreach(var ext in new[]{"ass","SSA"})
+                {
+                    files.SetData(DataFormats.FileDrop,new[]{"comments."+ext});
+                    Check(smallPanel.PreviewFileDrag(files,DragDropEffects.Copy)==DragDropEffects.Copy && smallPanel.IsVisible,ext+" keeps the panel as the drop target");
+                }
+                foreach(var ext in new[]{"mp3","mp4"})
+                {
+                    files.SetData(DataFormats.FileDrop,new[]{"media."+ext});
+                    Check(smallPanel.PreviewFileDrag(files,DragDropEffects.Copy)==DragDropEffects.None && !smallPanel.IsVisible,ext+" hides the drop target immediately");
+                    hovering.TickAt(host,true,.9,pointer,video,true);
+                    Check(!smallPanel.IsVisible,"continued drag does not reveal the panel");
+                    hovering.TickAt(host,true,1,pointer,video,false);
+                    Check(smallPanel.IsVisible,"releasing the drag restores hover");
+                }
                 hovering.Enabled=false;
                 Check(HoverWindow()==null && Native.GetForegroundWindow()==foreground,"disabling background panel releases its window without activation");
             }

@@ -19,6 +19,7 @@ internal sealed class PlaybackPanel : IDisposable
     PlaybackPanelWindow? window;
     nint owner;
     bool disposed;
+    bool passingFileDrag;
     bool enabled=true;
     internal event Action<string,bool>? SourceChanged;
     internal event Action<string,bool>? CommonChanged;
@@ -71,22 +72,28 @@ internal sealed class PlaybackPanel : IDisposable
     }
     // Pointer inputs can be supplied by the off-screen regression test without
     // moving the user's cursor or activating any application.
-    internal void TickAt(nint player,bool loaded,double now,Native.Point cursor,nint hit)
+    internal void TickAt(nint player,bool loaded,double now,Native.Point cursor,nint hit,bool? dragButtonDown=null)
     {
         if(disposed)return;
         if(!enabled)return;
         lastTick=now;
         if(player!=owner){window?.Close();window=null;owner=player;Reset();}
+        // Hiding changes the OLE drop target, so we won't receive the final Drop.
+        // Keep the panel out of the way until the drag button is released.
+        if(passingFileDrag)
+        {
+            if(dragButtonDown ?? (GetAsyncKeyState(1)<0 || GetAsyncKeyState(2)<0))return;
+            passingFileDrag=false;
+        }
         if(!loaded || player==0 || !Native.IsWindow(player) || !Native.IsWindowVisible(player)
             || Native.IsIconic(player) || !IsWindowEnabled(player)){Hide();return;}
         nint video=Native.GetDlgItem(player,59648);var origin=new Native.Point();
         if(video==0 || !Native.GetClientRect(video,out var client) || !Native.ClientToScreen(video,ref origin)){Hide();return;}
         double scale=Math.Max(96,GetDpiForWindow(player))/96d;
         var viewport=new Rect(origin.X,origin.Y,client.Width,client.Height);
-        // Keep buttons readable; very small video surfaces cannot contain the panel.
-        if(viewport.Width<320*scale || viewport.Height<140*scale){Hide();return;}
         var pointer=new Point(cursor.X,cursor.Y);
-        var corner=ActivationBounds(viewport,scale);
+        var corner=PlaybackPanelWindow.PanelBounds(viewport,scale,window?.PanelHeight??PlaybackPanelWindow.PreferredHeight);
+        if(corner.IsEmpty){Hide();return;}
         bool inPanel=window?.IsVisible==true && GetWindowRect(window.Handle,out var panelRect)
             && new Rect(panelRect.Left,panelRect.Top,panelRect.Width,panelRect.Height).Contains(pointer);
         // Do not react through an unrelated window covering the player.
@@ -98,6 +105,7 @@ internal sealed class PlaybackPanel : IDisposable
         if(window==null)
         {
             window=new PlaybackPanelWindow(ChangeSpeedAsync,JumpAsync,()=>openSettings?.Invoke(),DropCommentary);
+            window.PassFileDrag+=()=>{passingFileDrag=true;Hide();};
             window.SourceChanged+=(source,on)=>SourceChanged?.Invoke(source,on);
             window.CommonChanged+=(name,on)=>CommonChanged?.Invoke(name,on);
             window.FetchRequested+=force=>FetchRequested?.Invoke(force);
@@ -129,16 +137,8 @@ internal sealed class PlaybackPanel : IDisposable
         var name=new StringBuilder(64);Native.GetClassName(candidate,name,name.Capacity);
         return name.ToString()=="NicoBEGpuOverlay";
     }
-    internal static Rect ActivationBounds(Rect viewport,double scale)
-    {
-        // Approximate the toolbar and two button rows (including wrapping) without creating
-        // or measuring a hidden WPF window on every polling tick.
-        double width=Math.Min(PlaybackPanelWindow.PreferredWidth,viewport.Width/scale-24);
-        int columns=Math.Max(1,(int)((width-88)/54));
-        double height=30+30*(Math.Ceiling(430/Math.Max(240,width-86))+Math.Ceiling(6d/columns)+Math.Ceiling(7d/columns));
-        return PlaybackPanelWindow.Bounds(viewport,new Size(width*scale,height*scale),12*scale);
-    }
     public void Dispose(){if(disposed)return;disposed=true;generation++;window?.Close();window=null;hover.Reset();}
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Native.Point point);
     [DllImport("user32.dll")] static extern nint WindowFromPoint(Native.Point point);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(nint window);
@@ -158,7 +158,10 @@ internal sealed class PanelHover
 
 internal sealed class PlaybackPanelWindow : Window
 {
-    internal const double PreferredWidth=544;
+    internal const double PreferredWidth=544, PreferredHeight=120;
+    readonly Border frame;
+    internal double PanelHeight=>frame.DesiredSize.Height>0?frame.DesiredSize.Height:PreferredHeight;
+    internal event Action? PassFileDrag;
     internal event Action<string,bool>? SourceChanged;
     internal event Action<string,bool>? CommonChanged;
     internal event Action<bool>? FetchRequested;
@@ -189,13 +192,14 @@ internal sealed class PlaybackPanelWindow : Window
         Func<string,Task<string?>>? dropCommentary=null)
     {
         Title="NicoBE 操作パネル";WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;
-        WindowStartupLocation=WindowStartupLocation.Manual;Left=Top=-32000;Width=PreferredWidth;Height=120;
+        WindowStartupLocation=WindowStartupLocation.Manual;Left=Top=-32000;Width=PreferredWidth;Height=PreferredHeight;
         ShowInTaskbar=false;ShowActivated=false;Focusable=false;AllowsTransparency=true;
         FontFamily=new FontFamily("Yu Gothic UI");FontSize=14;
         SettingsTheme.Apply(this);Background=Brushes.Transparent;
         var body=new StackPanel();
-        var frame=new Border {Background=new SolidColorBrush(Color.FromArgb(246,28,32,38)),BorderBrush=SettingsTheme.Line,
-            BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(3),Padding=new Thickness(12,8,12,8),Child=body};Content=frame;
+        frame=new Border {Width=PreferredWidth,Background=new SolidColorBrush(Color.FromArgb(246,28,32,38)),BorderBrush=SettingsTheme.Line,
+            BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(3),Padding=new Thickness(12,8,12,8),Child=body};
+        Content=new Viewbox {Stretch=Stretch.Uniform,StretchDirection=StretchDirection.DownOnly,Child=frame};
         if(dropCommentary!=null)
         {
             var layers=new Grid();frame.Child=layers;layers.Children.Add(body);
@@ -211,9 +215,8 @@ internal sealed class PlaybackPanelWindow : Window
             AllowDrop=true;
             void PreviewFile(object sender,DragEventArgs e)
             {
-                bool valid=CommentaryDropPath(e.Data)!=null&&(e.AllowedEffects&DragDropEffects.Copy)!=0;
-                e.Effects=valid?DragDropEffects.Copy:DragDropEffects.None;
-                dropHint.Visibility=valid?Visibility.Visible:Visibility.Collapsed;
+                e.Effects=PreviewFileDrag(e.Data,e.AllowedEffects);
+                dropHint.Visibility=e.Effects==DragDropEffects.Copy?Visibility.Visible:Visibility.Collapsed;
                 e.Handled=true;
             }
             PreviewDragEnter+=PreviewFile;
@@ -354,19 +357,11 @@ internal sealed class PlaybackPanelWindow : Window
     }
     static Border SegmentFrame(UIElement content,double width=double.NaN)=>new(){Child=content,Width=width,BorderBrush=new SolidColorBrush(Color.FromRgb(108,121,133)),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(3),Margin=new Thickness(0,0,4,0),ClipToBounds=true};
     static void AddDivider(Panel parent)=>parent.Children.Add(new Border{Height=6});
-    sealed class Segments:UniformGrid
-    {
-        protected override Size MeasureOverride(Size available)
-        {
-            Columns=double.IsFinite(available.Width)?Math.Min(Math.Max(1,Children.Count),Math.Max(1,(int)(available.Width/54))):Math.Max(1,Children.Count);
-            return base.MeasureOverride(available);
-        }
-    }
-    static Segments SegmentRow(Panel parent,string label)
+    static UniformGrid SegmentRow(Panel parent,string label)
     {
         var row=new Grid();row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(60)});row.ColumnDefinitions.Add(new ColumnDefinition());
         row.Children.Add(new TextBlock{Text=label,FontSize=14,VerticalAlignment=VerticalAlignment.Center});
-        var group=new Segments();var border=SegmentFrame(group);border.Margin=new Thickness(0);Grid.SetColumn(border,1);row.Children.Add(border);parent.Children.Add(row);return group;
+        var group=new UniformGrid{Rows=1};var border=SegmentFrame(group);border.Margin=new Thickness(0);Grid.SetColumn(border,1);row.Children.Add(border);parent.Children.Add(row);return group;
     }
     void Feedback(bool success)=>error.Visibility=success?Visibility.Collapsed:Visibility.Visible;
     void SetBusy(bool value)
@@ -374,6 +369,12 @@ internal sealed class PlaybackPanelWindow : Window
         busy=value;
         // Execute guards repeated clicks. Keep the button appearance unchanged:
         // the disabled style faded the entire panel on every speed/seek request.
+    }
+    internal DragDropEffects PreviewFileDrag(IDataObject data,DragDropEffects allowed)
+    {
+        if(CommentaryDropPath(data)!=null)return allowed & DragDropEffects.Copy;
+        if(data.GetDataPresent(DataFormats.FileDrop,false))PassFileDrag?.Invoke();
+        return DragDropEffects.None;
     }
     internal static string? CommentaryDropPath(IDataObject data)
     {
@@ -413,12 +414,11 @@ internal sealed class PlaybackPanelWindow : Window
     {
         if(owner!=player){new WindowInteropHelper(this).Owner=player;owner=player;}
         new WindowInteropHelper(this).EnsureHandle();
-        double desiredWidth=Math.Min(PreferredWidth,video.Width/scale-24);
-        Width=desiredWidth;
-        ((FrameworkElement)Content).Measure(new Size(desiredWidth,double.PositiveInfinity));
-        Height=((FrameworkElement)Content).DesiredSize.Height;
-        if(Height*scale>video.Height-24*scale){Hide();return;}
-        var bounds=Bounds(video,new Size(Width*scale,Height*scale),12*scale);
+        frame.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+        var bounds=PanelBounds(video,scale,PanelHeight);
+        if(bounds.IsEmpty){Hide();return;}
+        Width=bounds.Width/scale;
+        Height=bounds.Height/scale;
         if(bounds!=previous || !IsVisible)
         {
             // Position the hidden HWND before its first Show; no centered flash.
@@ -427,7 +427,17 @@ internal sealed class PlaybackPanelWindow : Window
         }
         if(!IsVisible)Show();
     }
-    internal static Rect Bounds(Rect video,Size size,double inset)=>new(video.Left+inset,video.Bottom-size.Height-inset,size.Width,size.Height);
+    // Use the same physical pixels for hover, rendering and the native drop target.
+    internal static Rect PanelBounds(Rect video,double dpiScale,double panelHeight=PreferredHeight)
+    {
+        double maxWidth=Math.Floor(video.Width/2),maxHeight=Math.Floor(video.Height/2);
+        double scale=Math.Min(dpiScale,Math.Min(maxWidth/PreferredWidth,maxHeight/panelHeight));
+        if(scale<=0)return Rect.Empty;
+        double width=Math.Min(maxWidth,Math.Ceiling(PreferredWidth*scale));
+        double height=Math.Min(maxHeight,Math.Ceiling(panelHeight*scale));
+        double inset=Math.Round(12*scale);
+        return new Rect(video.Left+inset,video.Bottom-height-inset,width,height);
+    }
     nint InsertAfter()
     {
         // Above this player's comment layer, but below unrelated applications.
