@@ -163,8 +163,44 @@ public static class EncoderJob
         return double.NaN;
     }
 
-    internal static double ValidateOutputTimeline(JsonElement output,JsonElement inputVideo,JsonElement[] inputAudio,
-        IReadOnlyDictionary<int,bool> dualMono,double sourceOrigin,double sourceDuration,double? limit)
+    // A late-starting PID may inherit the entire TS duration in the initial probe.
+    // Only scan a disputed track. Select by PID because a longer probe can change stream indices.
+    static async Task<double> AudioPacketEnd(string probe,string input,string pid,double origin,bool wrap,CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var args=new[]{"-v","quiet","-probesize","80000000","-analyzeduration","35000000",
+            "-select_streams","i:"+pid,"-show_entries","packet=pts_time,duration_time","-of","csv=p=0",input};
+        using var process=Process.Start(StartInfo(probe,args))??throw new IOException("ffprobeを起動できません。");
+        using var cancel=token.Register(()=>Kill(process));
+        var drain=process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        double end=double.NegativeInfinity;
+        try
+        {
+            while(await process.StandardOutput.ReadLineAsync(token).ConfigureAwait(false) is {} line)
+            {
+                var fields=line.Split(',',3);
+                if(fields.Length<2 || !double.TryParse(fields[0],NumberStyles.Float,CultureInfo.InvariantCulture,out double pts)
+                    || !double.IsFinite(pts))continue;
+                double time=pts-origin;
+                if(wrap && time < -TsClockPeriodSeconds/2)time+=TsClockPeriodSeconds;
+                if(double.TryParse(fields[1],NumberStyles.Float,CultureInfo.InvariantCulture,out double duration)
+                    && double.IsFinite(duration) && duration>0)time+=duration;
+                end=Math.Max(end,time);
+            }
+        }
+        catch{Kill(process);throw;}
+        finally
+        {
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            await drain.ConfigureAwait(false);
+        }
+        token.ThrowIfCancellationRequested();
+        return process.ExitCode==0 && end>0 ? end : double.NaN;
+    }
+
+    internal static async Task<double> ValidateOutputTimeline(JsonElement output,JsonElement inputVideo,JsonElement[] inputAudio,
+        IReadOnlyDictionary<int,bool> dualMono,double sourceOrigin,double sourceDuration,double? limit,
+        Func<JsonElement,Task<double>>? readPacketEnd=null)
     {
         const double tolerance=3.0; // TS duration estimates, codec delay and tail padding.
         double videoEnd=StreamEnd(inputVideo,sourceOrigin);
@@ -175,10 +211,10 @@ public static class EncoderJob
         {
             double end=StreamEnd(track,sourceOrigin);
             int index=track.GetProperty("index").GetInt32();
-            return Enumerable.Repeat(end>0?ExpectedEnd(end):double.NaN,dualMono.ContainsKey(index)?2:1);
+            return Enumerable.Repeat((Track:track,End:end>0?ExpectedEnd(end):double.NaN),dualMono.ContainsKey(index)?2:1);
         }).ToArray();
         double expectedVideo=ExpectedEnd(videoEnd);
-        double expectedDuration=expectedAudio.Where(double.IsFinite).Append(expectedVideo).Max();
+        double expectedDuration=expectedAudio.Select(a=>a.End).Where(double.IsFinite).Append(expectedVideo).Max();
         double actualDuration=Number(output.GetProperty("format"),"duration",double.NaN);
         if(!double.IsFinite(actualDuration)||actualDuration<=0||Math.Abs(actualDuration-expectedDuration)>tolerance)
             throw new InvalidDataException($"出力動画の尺が元TSと一致しません（想定 {N(expectedDuration)} 秒、出力 {N(actualDuration)} 秒）。");
@@ -191,10 +227,21 @@ public static class EncoderJob
         if(actualAudio.Length!=expectedAudio.Length)throw new InvalidDataException("出力音声のトラック数が元TSと一致しません。");
         for(int index=0;index<actualAudio.Length;index++)
         {
-            double actual=StreamEnd(actualAudio[index]),expected=expectedAudio[index];
-            if(!double.IsFinite(actual)||actual<=0||actual>actualDuration+tolerance
-                ||(double.IsFinite(expected)&&Math.Abs(actual-expected)>tolerance))
-                throw new InvalidDataException($"音声トラック {index+1} の終了時刻が不正です（想定 {N(expected)} 秒、出力 {N(actual)} 秒）。");
+            double actual=StreamEnd(actualAudio[index]),expected=expectedAudio[index].End;
+            if(double.IsFinite(actual)&&actual>0&&actual<=actualDuration+tolerance)
+            {
+                if(!double.IsFinite(expected)||Math.Abs(actual-expected)<=tolerance)continue;
+                if(readPacketEnd!=null)
+                {
+                    double measured=await readPacketEnd(expectedAudio[index].Track);
+                    if(double.IsFinite(measured)&&measured>0)
+                    {
+                        expected=ExpectedEnd(measured);
+                        if(Math.Abs(actual-expected)<=tolerance)continue;
+                    }
+                }
+            }
+            throw new InvalidDataException($"音声トラック {index+1} の終了時刻が不正です（想定 {N(expected)} 秒、出力 {N(actual)} 秒）。");
         }
         return actualDuration;
     }
@@ -372,7 +419,19 @@ public static class EncoderJob
             double expectedFirst=sourcePts-selectedStart;
             await File.AppendAllTextAsync(log,$"\nTiming: source={N(sourcePts)} selectedStart={N(selectedStart)} expected={N(expectedFirst)} actual={N(outputPts)}\n",token);
             if(Math.Abs(outputPts-expectedFirst)>1d/settings.FrameRate+.02)throw new Exception("先頭映像の時刻が想定より変化したため、コメント同期を確認できません。");
-            double outputDuration=ValidateOutputTimeline(encoded.RootElement,inputVideo,inputAudio,dualMono,selectedStart,sourceDuration,testSeconds);
+            // Reuse the scan for split dual mono tracks and the final MKV verification.
+            var packetEnds=new Dictionary<string,double>();
+            async Task<double> ReadPacketEnd(JsonElement track)
+            {
+                if(!track.TryGetProperty("id",out var id)||id.GetString() is not {Length:>0} pid)return double.NaN;
+                if(packetEnds.TryGetValue(pid,out double cached))return cached;
+                progress.Report(new("音声を再確認",1,"元TSの音声の終了時刻を確認しています"));
+                double end=await Task.Run(()=>AudioPacketEnd(settings.Ffprobe,input,pid,selectedStart,normalizeWrap,token),token);
+                await File.AppendAllTextAsync(log,$"Audio timing: PID={pid} estimatedEnd={N(StreamEnd(track,selectedStart))} packetEnd={N(end)}\n",token);
+                return packetEnds[pid]=end;
+            }
+            Task<double> ValidateTimeline(JsonElement output)=>ValidateOutputTimeline(output,inputVideo,inputAudio,dualMono,selectedStart,sourceDuration,testSeconds,ReadPacketEnd);
+            double outputDuration=await ValidateTimeline(encoded.RootElement);
             var metadata=new Mp4RecordingMetadata(1,recording.Start.AddSeconds(delta-outputPts).ToUniversalTime(),recording.Start.ToUniversalTime(),recording.ServiceId,recording.NetworkId,Path.GetFileName(input),outputDuration,sourcePts,outputPts);
             if(comments!=null)
             {
@@ -388,7 +447,7 @@ public static class EncoderJob
                     .Where(c=>c.MediaSeconds>=0 && c.MediaSeconds<outputDuration).ToList();
                 progress.Report(new("字幕・同期情報を保存",1,selected==null?"MKVへ録画情報を保存しています":"MKVへASS字幕を埋め込んでいます"));
                 await FinishMkv(partial,settings,metadata,selected,audio,dualMono,warnings,
-                    output=>ValidateOutputTimeline(output,inputVideo,inputAudio,dualMono,selectedStart,sourceDuration,testSeconds),token);
+                    ValidateTimeline,token);
             }
             else
             {
@@ -470,7 +529,7 @@ public static class EncoderJob
         }
     }
     static async Task FinishMkv(string partial,EncoderSettings settings,Mp4RecordingMetadata metadata,List<Comment>? comments,
-        IReadOnlyList<int> audio,IReadOnlyDictionary<int,bool> dualMono,List<string> warnings,Action<JsonElement> validateTimeline,CancellationToken token)
+        IReadOnlyList<int> audio,IReadOnlyDictionary<int,bool> dualMono,List<string> warnings,Func<JsonElement,Task<double>> validateTimeline,CancellationToken token)
     {
         string ass=Path.Combine(EncoderPaths.Temp,"comments-"+Guid.NewGuid().ToString("N")+".ass");
         string muxed=partial+".mux.mkv";
@@ -490,7 +549,7 @@ public static class EncoderJob
             await Capture(settings.Ffmpeg,args,token);
             using var probe=await Probe(settings.Ffprobe,muxed,token);
             ValidateAudio(probe.RootElement,audio,dualMono);
-            validateTimeline(probe.RootElement);
+            await validateTimeline(probe.RootElement);
             if(ContainerComments.Metadata(probe.RootElement.GetProperty("format"))!=metadata)throw new IOException("MKVの録画情報を確認できません。");
             int video=probe.RootElement.GetProperty("streams").EnumerateArray().First(s=>s.GetProperty("codec_type").GetString()=="video").GetProperty("index").GetInt32();
             double first=await FirstFrame(settings.Ffprobe,muxed,video,token);

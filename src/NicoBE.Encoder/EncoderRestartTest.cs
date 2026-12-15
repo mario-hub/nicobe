@@ -93,6 +93,29 @@ internal static class EncoderRestartTest
             Field<EncoderQueueRecovery>(failed,"recovery").Save(Array.Empty<string>(),settings);
         }
         finally{failed.Close();}
+        var batch=new EncoderWindow(new[]{first,second},settings);
+        try
+        {
+            batch.RunJob=(input,_,_,_)=>throw new IOException("test failure: "+Path.ChangeExtension(input,"log"));
+            await Encode(batch);
+            var errors=Field<TextBox>(batch,"errorText");
+            var status=Field<TextBox>(batch,"status");
+            string report=errors.Text;
+            Check(status.Text.Contains("失敗 2件")&&report.Contains("first.ts")&&report.Contains("first.log")
+                &&report.Contains("second.ts")&&report.Contains("second.log"),"Both failed jobs and both log paths are present in the result");
+            var panel=(DockPanel)((TabItem)batch.Tabs.Items[0]).Content;
+            var grid=panel.Children.OfType<DataGrid>().Single();
+            grid.SelectedIndex=1;grid.SelectedIndex=0;
+            Check(errors.Text==report,"Selecting failed rows preserves the entire error report");
+            batch.RunJob=(input,_,_,_)=>input==first?throw new IOException("retry failed"):throw new OperationCanceledException("retry cancelled");
+            await Encode(batch);
+            Check(errors.Text.Contains("retry failed")&&errors.Text.Contains("retry cancelled")&&!errors.Text.Contains("first.log")
+                &&status.Text.Contains("失敗 1件"),"Retry clears old details and cancellation preserves earlier failures");
+            batch.RunJob=(input,_,_,_)=>Task.FromResult(new EncodeResult(Path.ChangeExtension(input,"mp4"),"test.log",null!));
+            await Encode(batch);
+            Check(errors.Text.Length==0&&status.Text.Contains("完了 2件"),"Successful retry clears the previous batch errors");
+        }
+        finally{batch.Close();}
         using(var checkpoint=EncoderQueueRecovery.Create())
         {
             checkpoint.Save(new[]{first},settings);string before=File.ReadAllText(checkpoint.FileName);

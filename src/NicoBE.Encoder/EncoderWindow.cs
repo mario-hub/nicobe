@@ -19,13 +19,13 @@ public sealed class QueueItem : INotifyPropertyChanged
     public required string Path {get;init;}
     public string Name=>System.IO.Path.GetFileName(Path);
     string state="待機";public string State {get=>state;set{state=value;PropertyChanged?.Invoke(this,new(nameof(State)));}}
-    public string Error {get;set;}="";
     public event PropertyChangedEventHandler? PropertyChanged;
 }
 public sealed class EncoderWindow : Window
 {
     sealed record Choice(string Value,string Label);
     readonly ObservableCollection<QueueItem> queue=new();
+    readonly Dictionary<QueueItem,int> errorOffsets=new();
     readonly ComboBox codec=Select(("H264","H.264"),("H265","H.265 / HEVC"),("AV1","AV1"));
     readonly ComboBox container=Select(("MP4","MP4"),("MKV","MKV"));
     readonly ComboBox backend=Select(("CPU","CPU"),("NVENC","NVIDIA NVENC"),("QSV","Intel QSV"),("AMF","AMD AMF"));
@@ -122,7 +122,12 @@ public sealed class EncoderWindow : Window
         remove.AddHandler(Button.ClickEvent,new RoutedEventHandler((sender,e)=>{if(cancellation==null && sender is Button {DataContext:QueueItem item})queue.Remove(item);e.Handled=true;}));
         var removeCell=new Style(typeof(DataGridCell));removeCell.BasedOn=(Style)FindResource(typeof(DataGridCell));removeCell.Setters.Add(new Setter(Control.PaddingProperty,new Thickness(5,4,5,4)));
         grid.Columns.Add(new DataGridTemplateColumn {Header="",Width=50,MinWidth=50,CanUserResize=false,CanUserSort=false,CanUserReorder=false,CellStyle=removeCell,CellTemplate=new DataTemplate {VisualTree=remove}});operations.Children.Add(grid);
-        grid.SelectionChanged+=(_,_)=>{if(grid.SelectedItem is QueueItem item)ShowError(item.Error.Length>0?item.Name+"\n"+item.Error:"");};
+        grid.SelectionChanged+=(_,_)=>
+        {
+            if(grid.SelectedItem is not QueueItem item || !errorOffsets.TryGetValue(item,out int offset))return;
+            int line=errorText.GetLineIndexFromCharacterIndex(offset);
+            if(line>=0)errorText.ScrollToLine(line);
+        };
         queueActions.Children.Add(ActionButton("TSを追加",()=>
         {
             var dialog=new OpenFileDialog {Title="エンコードするTSを選択",Filter="録画TS|*.ts;*.m2ts;*.mts",Multiselect=true};if(dialog.ShowDialog(this)==true)AddFiles(dialog.FileNames);
@@ -206,7 +211,7 @@ public sealed class EncoderWindow : Window
         if(recovery?.Snapshot is not {} state)return;
         try{recovery.Save(queue.Select(q=>q.Path),state.Settings);}
         catch(Exception ex)
-        {queueSaveFailed=true;ShowError("残りのキューを保存できませんでした。次の処理を停止します。\n"+ex.Message);}
+        {queueSaveFailed=true;AppendError("残りのキューを保存できませんでした。次の処理を停止します。\n"+ex.Message);}
     }
     void ShowRuntimeWarning(string message)
     {
@@ -370,7 +375,7 @@ public sealed class EncoderWindow : Window
             {
                 RuntimeWatch.CheckNow();
                 if(cancellation.IsCancellationRequested||RuntimeWatch.RestartRequired||queueSaveFailed)break;
-                item.Error="";bool itemFinished=false;
+                bool itemFinished=false;
                 SetBatch(Array.IndexOf(pending,item)+1,pending.Length);rateText.Text="";
                 var reporter=new Progress<EncodeProgress>(p=>{if(itemFinished)return;if(p.Command!=null)extraArguments.LastCommand=p.Command;item.State=p.Stage;status.Text=$"{p.Stage} — {item.Name}";rateText.Text=p.SpeedText??"";detail.Text=p.RateText==null?p.Detail:"";progress.Value=p.Fraction;});
                 try
@@ -378,8 +383,8 @@ public sealed class EncoderWindow : Window
                     var result=await RunJob(item.Path,settings,reporter,cancellation.Token);itemFinished=true;item.State="完了";completed++;queue.Remove(item);detail.Text="保存先: "+result.Output;
                     if(result.Warnings.Count>0)warnings.Add(item.Name+"\n"+string.Join("\n",result.Warnings)+"\n保存先: "+result.Output);
                 }
-                catch(OperationCanceledException ex){item.State="中止";item.Error=ex.Message;ShowError(item.Name+"\n"+ex.Message);break;}
-                catch(Exception ex){item.State="失敗";item.Error=ex.Message;failed++;ShowError(item.Name+"\n"+ex.Message);}
+                catch(OperationCanceledException ex){item.State="中止";AppendError(ex.Message,item);break;}
+                catch(Exception ex){item.State="失敗";failed++;AppendError(ex.Message,item);}
                 finally{itemFinished=true;}
             }
             RuntimeWatch.CheckNow();
@@ -396,15 +401,30 @@ public sealed class EncoderWindow : Window
             cancellation?.Dispose();cancellation=null;start.IsEnabled=!RuntimeWatch.RestartRequired;cancel.IsEnabled=false;settingsPanel.IsEnabled=true;assStyle.IsEnabled=true;basicPanel.IsEnabled=true;queueActions.IsEnabled=true;if(closeAfterStop)Close();
         }
     }
-    void ShowError(string text){errorText.Text=text;errorPanel.Visibility=text.Length>0?Visibility.Visible:Visibility.Collapsed;}
+    void ShowError(string text)
+    {
+        errorOffsets.Clear();errorText.Text=text;
+        errorPanel.Visibility=text.Length>0?Visibility.Visible:Visibility.Collapsed;
+    }
+    void AppendError(string message,QueueItem? item=null)
+    {
+        if(errorText.Text.Length>0)errorText.AppendText("\n\n");
+        if(item!=null)
+        {
+            errorOffsets[item]=errorText.Text.Length;
+            errorText.AppendText($"【{item.State}】{item.Name}\n");
+        }
+        errorText.AppendText(message);
+        errorPanel.Visibility=Visibility.Visible;
+    }
     void ShowWarnings(IReadOnlyList<string> warnings)
     {warningText.Text=warnings.Count==0?"":$"警告（{warnings.Count}件）\n\n"+string.Join("\n\n",warnings);warningPanel.Visibility=warnings.Count>0?Visibility.Visible:Visibility.Collapsed;}
     void SetBatch(int current,int total){batchDisplay=$"{current} / {total}";UpdateElapsed();}
     void UpdateElapsed(){var time=elapsed.Elapsed;elapsedText.Text=$"経過時間 {(int)time.TotalHours:00}:{time.Minutes:00}:{time.Seconds:00} ( {batchDisplay} )";}
     internal void PreviewFailure()
     {
-        var item=new QueueItem {Path="サンプル.ts",State="失敗",Error="コメント同期の検証に失敗しました。\n動画は削除せず保持しました: 出力先\\サンプル_同期確認失敗.mp4\n処理ログ: encoder\\logs\\sample.log"};
-        queue.Add(item);ShowError(item.Name+"\n"+item.Error);status.Text="処理が終了しました　完了 0件 / 失敗 1件";status.Foreground=errorText.Foreground;
+        var item=new QueueItem {Path="サンプル.ts",State="失敗"};
+        queue.Add(item);AppendError("コメント同期の検証に失敗しました。\n動画は削除せず保持しました: 出力先\\サンプル_同期確認失敗.mp4\n処理ログ: encoder\\logs\\sample.log",item);status.Text="処理が終了しました　完了 0件 / 失敗 1件";status.Foreground=errorText.Foreground;
         for(int i=1;i<=25;i++)queue.Add(new() {Path=$"録画番組_{i:00}.ts"});
         elapsedText.Text="経過時間  00:12:34";
         ShowWarnings(new[]{"コメントなしの録画.ts\n対象コメントが0件のため、コメントを保存せずに動画を出力しました。\n保存先: 出力先\\コメントなしの録画.mp4"});

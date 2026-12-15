@@ -29,11 +29,11 @@ internal static class EncoderTimelineTest
                  {"index":19,"start_time":"95157.46","duration":"8959.97"}]
                 """);
             var tracks=input.RootElement.EnumerateArray().ToArray();
-            double Validate(string json,JsonElement[]? audio=null,double? limit=null)
+            double Validate(string json,JsonElement[]? audio=null,double? limit=null,Func<JsonElement,Task<double>>? scan=null)
             {
                 using var output=JsonDocument.Parse(json);
                 return EncoderJob.ValidateOutputTimeline(output.RootElement,tracks[0],audio??tracks[1..],
-                    new Dictionary<int,bool>(),95157.46,8960.43,limit);
+                    new Dictionary<int,bool>(),95157.46,8960.43,limit,scan).GetAwaiter().GetResult();
             }
             void Reject(string json,string expected,string label)
             {
@@ -48,6 +48,22 @@ internal static class EncoderTimelineTest
                  {"codec_type":"audio","start_time":"0.00","duration":"8959.97"}]}
                 """;
             Check(Validate(good)==8960.50,"Accept continuous MP4 with normal stream delays");
+            int scans=0;
+            Task<double> Scan(JsonElement track)
+            {
+                scans++;
+                Check(track.GetProperty("index").GetInt32()==19,"Only the disputed source stream is scanned");
+                return Task.FromResult(8869.96);
+            }
+            Validate(good,scan:Scan);
+            Check(scans==0,"Normal audio requires no packet scan");
+            string early=good.Replace("8959.97","8870.00");
+            Check(Validate(early,scan:Scan)==8960.50 && scans==1,"Accept early ending audio confirmed by packet timestamps");
+            foreach(double measured in new[]{8959.97,double.NaN,0})
+            {
+                try{Validate(early,scan:_=>Task.FromResult(measured));throw new Exception("Unconfirmed audio end was accepted");}
+                catch(InvalidDataException ex){Check(ex.Message.Contains("音声トラック 2"),"Reject truncated or unverified audio: "+measured);}
+            }
             Reject(good.Replace("8960.50","104404.16"),"尺","Reject excess container duration even with correct start");
             Reject(good.Replace("8959.98","294.66"),"映像の終了時刻","Reject truncated video even when the container duration looks normal");
             Reject(good.Replace("8959.95","294.66"),"音声トラック 1","Reject truncated main audio with correct video duration");
