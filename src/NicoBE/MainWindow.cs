@@ -17,6 +17,7 @@ public sealed class MainWindow : Window
     readonly CheckBox showComments=new() {Content="コメントを表示",IsChecked=true,FontSize=16,Margin=new Thickness(0,0,18,0)};
     readonly DispatcherTimer poll;
     readonly CommentEngine engine;
+    readonly TsPlaybackClock tsClock;
     readonly OverlayWindow overlay;
     readonly PlaybackPanel playbackPanel;
     readonly PlaybackSpeedMemory speedMemory;
@@ -26,6 +27,7 @@ public sealed class MainWindow : Window
     PlaybackCommentSession? commentSession;
     double lastPanelUpdate;
     int generation;
+    int? pendingDuration;
     string? currentFile;
     double lastPositionWall=double.NegativeInfinity,lastStats;
     bool closing;
@@ -70,6 +72,11 @@ public sealed class MainWindow : Window
     public MainWindow(Config config)
     {
         this.config=config;engine=new(config);overlay=new(engine,config);
+        tsClock=new(position=>
+        {
+            if(closing)return;
+            engine.OnSeek(position,wall.Elapsed.TotalSeconds);PublishScene();
+        });
         playbackPanel=new((command,value)=>mpc?.SendControlAsync(command,value)??Task.FromResult(false),()=>SettingsRequested?.Invoke(mpc?.PlayerWindow??0)) {Enabled=config.PlaybackPanelVisible};
         speedMemory=new(speed=>mpc?.SendControlAsync(MpcClient.SetSpeed,speed.ToString("0.########",CultureInfo.InvariantCulture))??Task.FromResult(false),
             message=>ReportFailure("playback-speed",message)) {Enabled=config.KeepPlaybackSpeed};
@@ -100,7 +107,7 @@ public sealed class MainWindow : Window
         Closing+=(_,e)=>{if(!closing){e.Cancel=true;Hide();}};
         Closed+=(_,_)=>
         {
-            closing=true;StopLiveComments();preparation?.Cancel();preparation?.Dispose();preparation=null;poll.Stop();
+            closing=true;tsClock.Reset();StopLiveComments();preparation?.Cancel();preparation?.Dispose();preparation=null;poll.Stop();
             speedMemory.Dispose();playbackPanel.Dispose();subtitles.Restore();engine.Reset();overlay.Close();currentFile=null;
             if(mpc!=null){mpc.Message-=OnMessage;mpc.Dispose();mpc=null;}
         };
@@ -144,6 +151,7 @@ public sealed class MainWindow : Window
             else if(subtitles.AwaitingSuppression)value=value with{Status="字幕の切り替え待ち"};
             playbackPanel.SetCommentState(value);status.Text=value.Status;details.Text=value.Detail;
         },subtitles.SetSource,selection:selected,position:()=>engine.MediaPosition,droppedAss:droppedAss);
+        session.RecordingLoaded+=tsClock.SetRecording;
         commentSession=session;await session.StartAsync();
     }
     void OnMessage(uint code,string value)
@@ -155,6 +163,7 @@ public sealed class MainWindow : Window
             case MpcClient.SubtitleTracks:
                 subtitles.Receive(value);break;
             case MpcClient.Connect:
+                pendingDuration=null;
                 speedMemory.Reset();
                 playbackPanel.Reset();
                 knownPlaying=null;inferencePosition=null;lastInferredMovement=now;engine.SetPlaying(false,now);
@@ -172,31 +181,50 @@ public sealed class MainWindow : Window
                         if(pos>before+.005){lastInferredMovement=now;engine.SetPlaying(true,now);}
                         else if(now-lastInferredMovement>.4)engine.SetPlaying(false,now);
                     }
-                    inferencePosition=pos;engine.OnPosition(pos,now);lastPositionWall=now;
+                    inferencePosition=pos;
+                    double commentPosition=tsClock.Position(pos);
+                    if(!tsClock.Resolving)engine.OnPosition(commentPosition,now);
+                    lastPositionWall=now;
                 }break;
             case MpcClient.Seek:
-                if(double.TryParse(value,NumberStyles.Float,CultureInfo.InvariantCulture,out double seek)) {engine.OnSeek(seek,now);TraceLog.Write($"seek {seek:F3}");}break;
+                if(double.TryParse(value,NumberStyles.Float,CultureInfo.InvariantCulture,out double seek))
+                {
+                    tsClock.Seek(seek);
+                    if(tsClock.Resolving)engine.Active.Clear();
+                    else engine.OnSeek(seek,now);
+                    TraceLog.Write($"seek {seek:F3}");
+                }
+                break;
             case MpcClient.NowPlaying:
                 var fields=MpcClient.SplitFields(value);
-                if(fields.Length>=4 && Path.IsPathFullyQualified(fields[3]) && File.Exists(fields[3]))OnPlayerFile(fields[3]);
+                // NowPlaying may contain only a display label. In that case the
+                // matching playlist reply supplies the path but not the duration.
+                pendingDuration=fields.Length>=5 && int.TryParse(fields[4],NumberStyles.Integer,CultureInfo.InvariantCulture,out int duration)
+                    ?duration:null;
+                if(fields.Length>=4 && Path.IsPathFullyQualified(fields[3]) && File.Exists(fields[3]))
+                    OnPlayerFile(fields[3]);
                 else mpc!.Send(MpcClient.GetPlaylist);
                 break;
             case MpcClient.Playlist:
                 var entries=MpcClient.SplitFields(value);
                 if(entries.Length>1 && int.TryParse(entries[^1],out int index) && index>=0 && index<entries.Length-1 && File.Exists(entries[index]))OnPlayerFile(entries[index]);
+                pendingDuration=null;
                 break;
             case MpcClient.State:
                 if(value is "0" or "1" or "3")speedMemory.BeginFileChange();
                 if(value is "0" or "1" or "3")
                 {
+                    pendingDuration=null;
                     // Some opens announce Loading before Closing/Closed. Stop
                     // displaying the previous file as soon as loading begins.
                     overlay.Follow(mpc?.PlayerWindow??0,false);generation++;
-                    playbackPanel.Reset();StopLiveComments();subtitles.Reset();preparation?.Cancel();
+                    tsClock.Reset();playbackPanel.Reset();StopLiveComments();subtitles.Reset();preparation?.Cancel();
                     currentFile=null;knownPlaying=null;inferencePosition=null;lastPositionWall=double.NegativeInfinity;engine.Reset();
                 }
                 break;
             case MpcClient.Disconnect:
+                pendingDuration=null;
+                tsClock.Reset();
                 speedMemory.Reset();
                 playbackPanel.Reset();StopLiveComments();subtitles.Reset();generation++;preparation?.Cancel();currentFile=null;knownPlaying=null;inferencePosition=null;engine.Reset();status.Text="MPC-BEは終了しました。";break;
             case MpcClient.End:
@@ -208,7 +236,9 @@ public sealed class MainWindow : Window
     void OnPlayerFile(string file)
     {
         speedMemory.FileLoaded(Path.GetFullPath(file));
-        if(!string.Equals(Path.GetFullPath(file),currentFile,StringComparison.OrdinalIgnoreCase)){playbackPanel.Reset();_=PrepareCommentsAsync(file);}
+        if(!string.Equals(Path.GetFullPath(file),currentFile,StringComparison.OrdinalIgnoreCase)){tsClock.Reset();playbackPanel.Reset();_=PrepareCommentsAsync(file);}
+        if(pendingDuration is {} duration)tsClock.SetDuration(duration);
+        pendingDuration=null;
     }
     void Poll(object? sender,EventArgs e)
     {

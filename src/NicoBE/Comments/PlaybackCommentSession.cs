@@ -35,6 +35,7 @@ internal sealed class PlaybackCommentSession:IDisposable
     internal CommentSourceSelection Selection=>selection;
     readonly DispatcherTimer autoTimer;
     CommentMediaContext? context;
+    internal event Action<RecordingInfo>? RecordingLoaded;
     PastLogSnapshot? past;
     LiveCommentSession? live;
     FileSystemWatcher? watcher;
@@ -68,6 +69,7 @@ internal sealed class PlaybackCommentSession:IDisposable
             if(disposed)return;
             embeddedAvailable=hasEmbedded;
             context=loaded;
+            if(loaded.Growing && loaded.Recording is {} recording)RecordingLoaded?.Invoke(recording);
             localReady=!context.Growing;
             await AddSavedAsync(context.Saved);if(disposed)return;subtitle(context.Subtitle);
             if(context.Eligible){WatchCache();await ReadCacheAsync();}
